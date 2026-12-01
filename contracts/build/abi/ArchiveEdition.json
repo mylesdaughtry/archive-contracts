@@ -1018,6 +1018,11 @@
   },
   {
     "type": "error",
+    "name": "WindowEndsBeforeHold",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "ZeroUnits",
     "inputs": []
   }

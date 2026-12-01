@@ -38,8 +38,11 @@ Every piece points at one `ArchiveSale` and accepts a mint only from the wallet 
 1. **Buy.** A collector pays the artist's `price` and gets a ticket. The ETH is the artist's (`withdraw`).
 2. **Draw.** Once the block after the purchase exists, its hash draws a random number not yet drawn (a lazy
    Fisher–Yates over 1–512, in purchase order). Nobody, the buyer included, knows it when buying. Anyone can call
-   `draw`; each `buy` also draws older pending tickets. A ticket left undrawn for 256+ blocks is re-anchored to the next block (never a hash the caller can already
-   see, so nobody can pick their number by drawing late); the artist can also run a bot that calls `draw`.
+   `draw`; each `buy` and each new wave (`setWaveCap`) also draw older pending tickets. A ticket's number is fixed once its
+   deciding block exists, however late the draw: the hash comes from the EVM for 256 blocks, then from EIP-2935's
+   history contract for 8191 (~27 h). Only a ticket nobody draws for longer gets a fixed fallback number, never a fresh
+   roll, so nobody can re-roll by waiting. Tickets are for wallets only (`buy` needs `msg.sender == tx.origin`), since
+   the mint is checked against `tx.origin`.
 3. **Mint, one proof, one transaction.** The collector's page asks Tacit's relay to prove a `wrapcdpmint`
    (OP_WRAP_CDP_MINT): it locks a pending LP-share deposit behind the drawn piece and mints the piece in one settle.
    The proof can be made before the deposit exists (the deposit id is fixed by lp-share id, shares and commit), so the
@@ -64,7 +67,7 @@ calls `ArchiveSale.onPieceMinted(tx.origin, shares)`, which records the mint (on
 genuine piece of this series gets `NotPiece`) and, if the artist linked a token, calls `ArchiveToken.reward`:
 
 - the minter gets `PER_MINIMUM × min(shares, MAX_SHARES) / minimum shares`: 10,000 tokens at the minimum backing, more
-  for more, counted up to `MAX_SHARES` (1.85B shares ≈ 1 ETH on December 1), because tokens stay with the minter after
+  for more, counted up to `MAX_SHARES` (9.25B shares ≈ 5 ETH on December 1: up to 10M tokens, plus 2.5M reserve), because tokens stay with the minter after
   a redeem and an uncapped reward would pay for "back 100 ETH, take the tokens, redeem";
 - `RESERVE` (the artist) gets `RESERVE_BPS` (25%) more, to pair with ETH if a pool is ever opened.
 
@@ -90,7 +93,7 @@ no privacy leak; later owners of the piece get nothing from it.
 | `test/ArchiveLiquidity.t.sol` | 11 tests on the real pool + Tacit's real public AMM (real liquidity, swaps and fees). |
 | `test/ArchiveGuest.t.sol` | An LP-backed mint executed by Tacit's real proof program, settled, then grown by real trades. |
 | `test/ArchiveSeries.t.sol` | 8 tests: seeds, unique numbering, `createSeries` addresses, 1-of-1 views, live `tokenURI()`. |
-| `test/ArchiveSale.t.sol` | 15 tests: payment, sell-out, the draw (timing, every number once, late draws), only the ticket holder mints, ticket hand-on, look-alike pieces refused, payout. |
+| `test/ArchiveSale.t.sol` | 22 tests: payment, sell-out, waves, the draw (timing, every number once, late draws keep their number, the fallback, a failed history read), wallets only, only the ticket holder mints, ticket hand-on, look-alike pieces refused, payout. |
 | `test/ArchiveWrapMint.t.sol` | The mint page's path with Tacit's real proof program: buy, draw, shield, then ONE `wrapcdpmint` settle mints the piece. |
 | `test/ArchiveLifecycle.t.sol` | The rest of a piece's life with the real proof program: transfer, sale, gift, redeem (`fixtures/lifecycle_*`). |
 | `test/ArchiveRenderer.t.sol` | Renderer parity with the JS art (a 12-seed sample; all 512 with `RENDERER_PARITY_ALL=true`), SVG bytes, gas, size. |
@@ -119,9 +122,9 @@ lib/tacit       github.com/z0r0z/tacit          @ 71237ffffe             the con
 solc 0.8.36 (forge downloads it on the first build).
 
 ```
-forge test                                                   # 80 pass; 13 fork + 16 full-parity tests skip
+forge test                                                   # 86 pass; 14 fork + 16 full-parity tests skip
 RENDERER_PARITY_ALL=true forge test --match-path test/ArchiveRenderer.t.sol                       # 21 pass, ~3 min
-MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*' -vv   # 13 pass
+MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*' -vv   # 14 pass
 ```
 
 The fork is pinned to block 26,529,800 (`FORK_BLOCK` overrides it), so the RPC must serve historical state.
@@ -246,7 +249,7 @@ proof program (pinned mainnet ELF `elf/cxfer-guest`, sha256 `f7bc327d…`, vkey 
 | `position()` / `files()` / `earnedBps()` follow mint → trades → redeem | ✅ |
 | `tokenURI()` live: N° 007 / 058 / 256 / 512 naming, files, earnings, Unminted → Held → Redeemed | ✅ |
 | The sale: exact payment, sell-out at its size, waves (capped, raised by the artist, never below what's sold), artist-only price/open/payout/wave, payout to the artist | ✅ |
-| The draw waits for the next block, draws every number exactly once, and re-anchors a ticket left 256+ blocks to a fresh block | ✅ |
+| The draw waits for the next block, draws every number exactly once, and keeps a late ticket's number (EIP-2935 history, 8191 blocks), then a fixed fallback, never a re-roll | ✅ |
 | Only the ticket holder's own transaction mints the drawn piece; undrawn pieces can't be minted; tickets can be handed on | ✅ |
 | A look-alike piece (another artist, same number, same sale) can't use a ticket | ✅ |
 | **Tacit's real proof program accepts a `wrapcdpmint` for an Archive** (LP-share deposit as collateral), and its output mints the piece in one settle for the ticket holder | ✅ (822,850 cycles) |

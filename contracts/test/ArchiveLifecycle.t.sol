@@ -70,12 +70,12 @@ contract ArchiveLifecycleTest is LiquidityHarness {
         sale.setPrice(0.1 ether);
         sale.setOpen(true);
         vm.deal(buyer, 1 ether);
-        vm.prank(buyer);
+        vm.prank(buyer, buyer);
         sale.buy{value: 0.1 ether}(1);
         vm.roll(vm.getBlockNumber() + 2);
         sale.draw(1);
         _fund(buyer, 1_000_000, 200_000);
-        vm.startPrank(buyer);
+        vm.startPrank(buyer, buyer);
         amm.createPairAndAddLiquidityPublic(TAC, ETH, FEE, 1_000_000, 200_000, 0, 0, buyer);
         pool.shieldShares(poolId, SHARES_PER_ARCHIVE, vm.parseJsonBytes32(op, ".depositCommit"));
         vm.stopPrank();
@@ -96,7 +96,7 @@ contract ArchiveLifecycleTest is LiquidityHarness {
             (bytes memory out, ConfidentialPool.PublicValues memory pv) = _pv("1_wrap");
             string memory op = _op("1_wrap");
             eth.mint(carol, CAROL_ETH);
-            vm.startPrank(carol);
+            vm.startPrank(carol, carol);
             eth.approve(address(pool), CAROL_ETH);
             pool.wrap(ETH, CAROL_ETH, vm.parseJsonBytes32(op, ".depositCommit"));
             vm.stopPrank();

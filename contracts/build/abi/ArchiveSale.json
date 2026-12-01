@@ -35,6 +35,19 @@
   },
   {
     "type": "function",
+    "name": "BLOCK_HISTORY",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "FACTORY",
     "inputs": [],
     "outputs": [
@@ -510,6 +523,19 @@
   },
   {
     "type": "event",
+    "name": "DrawnLate",
+    "inputs": [
+      {
+        "name": "ticket",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
     "name": "OpenSet",
     "inputs": [
       {
@@ -565,25 +591,6 @@
     "inputs": [
       {
         "name": "price",
-        "type": "uint256",
-        "indexed": false,
-        "internalType": "uint256"
-      }
-    ],
-    "anonymous": false
-  },
-  {
-    "type": "event",
-    "name": "TicketReanchored",
-    "inputs": [
-      {
-        "name": "ticket",
-        "type": "uint256",
-        "indexed": true,
-        "internalType": "uint256"
-      },
-      {
-        "name": "atBlock",
         "type": "uint256",
         "indexed": false,
         "internalType": "uint256"
@@ -674,6 +681,16 @@
   {
     "type": "error",
     "name": "BadWaveCap",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "HistoryUnavailable",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "NotAWallet",
     "inputs": []
   },
   {

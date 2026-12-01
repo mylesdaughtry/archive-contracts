@@ -118,7 +118,7 @@ contract ArchiveMainnetForkTest is Test {
         uint256 tacAmt = (ethAmt / UNIT * rTac / rEth + 1_000_000) * UNIT; // a little extra TAC; the excess is refunded
         vm.deal(minter, 1 ether);
         deal(address(TAC_TOKEN), minter, tacAmt);
-        vm.startPrank(minter);
+        vm.startPrank(minter, minter);
         TAC_TOKEN.approve(address(AMM), tacAmt);
         uint256 got = AMM.createPairAndAddLiquidityPublic{value: ethAmt}(CETH, TAC, FEE, ethAmt, tacAmt, 0, 0, minter);
         assertGe(got, SHARES, "enough shares for one Archive");
@@ -161,7 +161,7 @@ contract ArchiveMainnetForkTest is Test {
 
     /// One round trip through the live public AMM: `eth` in for TAC, then all that TAC back for ETH.
     function _roundTrip(uint256 eth) internal returns (uint256 volumeEthUnits) {
-        vm.startPrank(trader);
+        vm.startPrank(trader, trader);
         uint256 tacOut = AMM.swapPublic{value: eth}(CETH, TAC, FEE, eth, 0, 0, trader);
         TAC_TOKEN.approve(address(AMM), tacOut);
         uint256 ethBack = AMM.swapPublic(TAC, CETH, FEE, tacOut, 0, 0, trader);
@@ -397,7 +397,7 @@ contract ArchiveMainnetForkTest is Test {
         uint256 tacAmt = (ethAmt / UNIT * rTac / rEth + 1_000_000) * UNIT;
         vm.deal(who, 1 ether);
         deal(address(TAC_TOKEN), who, tacAmt);
-        vm.startPrank(who);
+        vm.startPrank(who, who);
         TAC_TOKEN.approve(address(AMM), tacAmt);
         AMM.createPairAndAddLiquidityPublic{value: ethAmt}(CETH, TAC, FEE, ethAmt, tacAmt, 0, 0, who);
         depositId = POOL.shieldShares(TAC_CETH, SHARES, commit);
@@ -420,7 +420,7 @@ contract ArchiveMainnetForkTest is Test {
         sale.setPrice(0.1 ether);
         sale.setOpen(true);
         vm.deal(buyer, 1 ether);
-        vm.prank(buyer);
+        vm.prank(buyer, buyer);
         sale.buy{value: 0.1 ether}(1);
         uint256 bought = vm.getBlockNumber();
         vm.roll(bought + 2);
@@ -469,6 +469,22 @@ contract ArchiveMainnetForkTest is Test {
         sale.withdraw();
         assertEq(studio.balance, 0.1 ether, "the price went to the artist");
         assertEq(address(sale).balance, 0);
+    }
+
+    /// The sale reads a late ticket's deciding hash from EIP-2935's history contract. On mainnet it is live at the address
+    /// the sale uses, serves hashes far past the EVM's 256 blocks, and refuses blocks outside its 8191-block window.
+    function test_fork_the_block_history_contract_serves_old_hashes() public onlyFork {
+        address history = 0x0000F90827F1C53a10cb7A02335B175320002935;
+        ArchiveSale sale = new ArchiveSale(address(factory), address(this), 3);
+        assertEq(sale.BLOCK_HISTORY(), history);
+        assertGt(history.code.length, 0, "deployed on mainnet");
+        uint256[3] memory ages = [uint256(300), 4000, 8191];
+        for (uint256 k; k < 3; ++k) {
+            (bool ok, bytes memory r) = history.staticcall(abi.encode(block.number - ages[k]));
+            assertTrue(ok && r.length == 32 && abi.decode(r, (bytes32)) != bytes32(0), "an old block's hash");
+        }
+        (bool tooOld,) = history.staticcall(abi.encode(block.number - 8192));
+        assertFalse(tooOld, "outside the window: refused");
     }
 
     /// Deploys the whole 512-piece series in chunks at the fork block and prices it at that block's base fee.

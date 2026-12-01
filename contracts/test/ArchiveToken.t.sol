@@ -35,7 +35,7 @@ contract ArchiveTokenTest is LiquidityHarness {
     }
 
     function _buyAndDraw(address who) internal returns (ArchiveEdition piece) {
-        vm.prank(who);
+        vm.prank(who, who);
         uint256 t = sale.buy{value: 0.01 ether}(1);
         vm.roll(vm.getBlockNumber() + 2);
         sale.draw(type(uint256).max);

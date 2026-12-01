@@ -17,10 +17,12 @@ interface IArchiveTokenReward {
 /// @title ArchiveSale
 /// @notice The paid, random mint for one artist's Archive series (N° 001–SIZE).
 ///
-///         1. **Buy.** A collector pays `price` per ticket. The ETH is the artist's (`withdraw`).
+///         1. **Buy.** A collector pays `price` per ticket from their own wallet (not a contract: the mint is checked
+///            against `tx.origin`, which a contract wallet never is). The ETH is the artist's (`withdraw`).
 ///         2. **Draw.** Once the block after the purchase exists, its hash picks a random number that hasn't been
 ///            drawn yet. Nobody knows it when buying, the buyer included, so nobody can choose. Tickets are drawn
-///            strictly in purchase order; anyone can call `draw`, and every `buy` draws older pending tickets first.
+///            strictly in purchase order; anyone can call `draw`, every `buy` draws older pending tickets first, and
+///            so does the artist's `setWaveCap`.
 ///         3. **Mint.** The ticket holder mints that piece through Tacit. A Tacit mint names its piece before it is
 ///            sent, which is why the number is drawn first. Each piece asks this contract (`mayMint`) and accepts
 ///            only a mint submitted by its ticket holder's own wallet (`tx.origin`).
@@ -30,10 +32,12 @@ interface IArchiveTokenReward {
 ///            the collector's tokens, scaled by the piece's backing (see ArchiveToken).
 ///
 ///         The draw is a shuffle without a list: `_slot[i]` is 0 until touched, meaning "number i + 1", so the series
-///         costs nothing to set up. If nobody draws a ticket within 256 blocks of the block that decides it (~50
-///         minutes), that hash is gone: the next draw call re-anchors the ticket to the following block instead (never
-///         a hash the caller can already see), so a late draw only delays it. The mint page draws right after each
-///         purchase, and anyone (an artist's bot) can draw pending tickets.
+///         costs nothing to set up. A ticket's number is fixed the moment its deciding block exists, however late the
+///         draw call comes: the hash is read from the EVM for 256 blocks, then from the EIP-2935 block-hash history
+///         contract for 8191 blocks (~27 hours). Declining a number by not drawing gets nothing new. Only a ticket nobody
+///         draws for over 8191 blocks loses its hash; it then gets a fixed fallback number (from the sale and the
+///         ticket's place, no block hash), never a fresh random one, so waiting can't buy a re-roll. The mint page draws
+///         right after each purchase, each new wave draws what's pending, and anyone can call `draw`.
 contract ArchiveSale {
     error NotArtist();
     error SaleClosed();
@@ -48,6 +52,8 @@ contract ArchiveSale {
     error WaveSoldOut();
     error BadWaveCap();
     error BadToken();
+    error NotAWallet();
+    error HistoryUnavailable();
 
     event Bought(uint256 indexed ticket, address indexed holder, uint256 price);
     event Drawn(uint256 indexed ticket, uint32 indexed seed, address indexed holder);
@@ -58,7 +64,8 @@ contract ArchiveSale {
     event Withdrawn(address to, uint256 amount);
     event TokenLinked(address token);
     event WaveCapSet(uint256 cap);
-    event TicketReanchored(uint256 indexed ticket, uint256 atBlock);
+    /// @notice A ticket drawn after its deciding hash had expired everywhere: it got the fixed fallback number.
+    event DrawnLate(uint256 indexed ticket);
     event PieceMinted(uint32 indexed seed, address indexed minter, uint256 shares);
 
     struct Ticket {
@@ -72,6 +79,10 @@ contract ArchiveSale {
     address public immutable ARTIST;
     /// @notice Pieces in the series: N° 001 to N° SIZE.
     uint32 public immutable SIZE;
+
+    /// @notice EIP-2935's block-hash history contract (live on mainnet since Pectra): serves the last 8191 block hashes.
+    address public constant BLOCK_HISTORY = 0x0000F90827F1C53a10cb7A02335B175320002935;
+    uint256 internal constant HISTORY_WINDOW = 8191;
 
     uint256 public price;
     bool public open;
@@ -111,7 +122,9 @@ contract ArchiveSale {
     // ───────────── collectors ─────────────
 
     /// @notice Buy `n` tickets at `price` each. Each will be drawn a random number from the block after this one.
+    ///         Only a wallet's own transaction may buy: a contract wallet's ticket could never be minted (see `mayMint`).
     function buy(uint256 n) external payable returns (uint256 first) {
+        if (msg.sender != tx.origin) revert NotAWallet();
         if (!open) revert SaleClosed();
         if (n == 0 || msg.value != price * n) revert WrongPayment();
         if (_tickets.length + n > SIZE) revert SoldOut();
@@ -130,10 +143,12 @@ contract ArchiveSale {
         return _drawReady(max);
     }
 
-    /// @notice Hand a ticket (drawn or not) to another wallet, which will then be the one allowed to mint it.
+    /// @notice Hand a ticket (drawn or not) to another wallet, which will then be the one allowed to mint it. The
+    ///         receiver must be a plain wallet (an EIP-7702 account counts), never a contract that couldn't mint.
     function transferTicket(uint256 ticket, address to) external {
         if (ticket >= _tickets.length) revert UnknownTicket();
         if (to == address(0)) revert ZeroAddress();
+        if (!_isWallet(to)) revert NotAWallet();
         Ticket storage t = _tickets[ticket];
         if (t.holder != msg.sender) revert NotHolder();
         if (t.seed != 0 && _minted(t.seed)) revert AlreadyMinted();
@@ -188,10 +203,12 @@ contract ArchiveSale {
     }
 
     /// @notice Start or raise a wave: tickets may be sold up to `cap` in all (0 lifts the cap). Never below what's sold.
+    ///         Also draws pending tickets, so the last tickets of a sold-out wave are settled by the next one.
     function setWaveCap(uint256 cap) external onlyArtist {
         if (cap != 0 && (cap < _tickets.length || cap > SIZE)) revert BadWaveCap();
         waveCap = cap;
         emit WaveCapSet(cap);
+        _drawReady(64);
     }
 
     function setOpen(bool o) external onlyArtist {
@@ -249,18 +266,24 @@ contract ArchiveSale {
         uint256 end = _tickets.length;
         while (i < end && count < max) {
             Ticket storage t = _tickets[i];
-            if (block.number <= uint256(t.boughtAt) + 1) break; // its deciding block doesn't exist yet
-            bytes32 h = blockhash(uint256(t.boughtAt) + 1);
-            if (h == bytes32(0)) {
-                // Undrawn for over 256 blocks, so its deciding hash is gone. Using a recent hash would let the caller
-                // choose the block (and so the number); instead the ticket is re-anchored to the next block, which
-                // nobody can know yet, and drawing stops here (tickets are drawn in order).
-                t.boughtAt = uint64(block.number);
-                emit TicketReanchored(i, block.number);
-                break;
-            }
+            uint256 deciding = uint256(t.boughtAt) + 1;
+            if (block.number <= deciding) break; // its deciding block doesn't exist yet
             uint256 left = SIZE - i; // numbers not yet drawn
-            uint256 pick = uint256(keccak256(abi.encode(h, address(this), i))) % left;
+            uint256 pick;
+            bytes32 h = blockhash(deciding);
+            if (h == bytes32(0)) {
+                uint256 age = block.number - deciding;
+                if (age <= HISTORY_WINDOW) {
+                    if (BLOCK_HISTORY.code.length == 0) break; // no history on this chain: wait for the fallback
+                    h = _historicHash(deciding);
+                } else {
+                    // Undrawn for over 8191 blocks: the hash is gone everywhere. A fixed fallback, never a fresh
+                    // random number, so a holder who declined the hash's number gains no new roll by waiting.
+                    pick = uint256(keccak256(abi.encode(address(this), i, "late"))) % left;
+                    emit DrawnLate(i);
+                }
+            }
+            if (h != bytes32(0)) pick = uint256(keccak256(abi.encode(h, address(this), i))) % left;
             uint32 seed = uint32(_take(pick, left));
             t.seed = seed;
             ticketOfSeed[seed] = i + 1;
@@ -282,6 +305,24 @@ contract ArchiveSale {
     function _at(uint256 i) internal view returns (uint32) {
         uint32 v = _slot[i];
         return v == 0 ? uint32(i + 1) : v;
+    }
+
+    /// @dev A block hash from EIP-2935's history contract. Any failed read reverts rather than falling through to the
+    ///      fallback number: otherwise a caller could starve this call of gas to pick that number instead.
+    function _historicHash(uint256 n) internal view returns (bytes32 h) {
+        (bool ok, bytes memory r) = BLOCK_HISTORY.staticcall(abi.encode(n));
+        if (!ok || r.length != 32) revert HistoryUnavailable();
+        h = abi.decode(r, (bytes32));
+        if (h == bytes32(0)) revert HistoryUnavailable();
+    }
+
+    /// @dev A plain wallet: no code, or an EIP-7702 delegation (0xef0100 ‖ address), which still sends its own
+    ///      transactions and so can mint.
+    function _isWallet(address a) internal view returns (bool) {
+        uint256 size = a.code.length;
+        if (size == 0) return true;
+        if (size != 23) return false;
+        return bytes3(a.code) == 0xef0100;
     }
 
     function _minted(uint32 seed) internal view returns (bool) {

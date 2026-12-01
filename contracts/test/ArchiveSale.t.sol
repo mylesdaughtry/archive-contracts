@@ -6,6 +6,28 @@ import {LiquidityHarness} from "./ArchiveLiquidity.t.sol";
 import {ArchiveEdition} from "../src/ArchiveEdition.sol";
 import {ArchiveSale} from "../src/ArchiveSale.sol";
 
+/// Stands in for EIP-2935's block-hash history contract (mainnet's lives at ArchiveSale.BLOCK_HISTORY): takes a 32-byte
+/// block number and returns that block's hash, for the 8191 blocks before this one only, as the real one does.
+/// Stateless: block n's hash is `hashOf(n)`, and the tests give the EVM the same hash for n.
+contract BlockHistoryStub {
+    function hashOf(uint256 n) public pure returns (bytes32) {
+        return keccak256(abi.encode("block", n));
+    }
+
+    fallback(bytes calldata data) external returns (bytes memory) {
+        uint256 n = abi.decode(data, (uint256));
+        require(n < block.number && block.number - n <= 8191, "out of range");
+        return abi.encode(hashOf(n));
+    }
+}
+
+/// A contract (a smart wallet, say) trying to buy a ticket.
+contract ContractBuyer {
+    function buy(ArchiveSale sale, uint256 price) external {
+        sale.buy{value: price}(1);
+    }
+}
+
 /// The paid, random mint: buy a ticket, the next block's hash draws a number, and only the ticket holder's own
 /// transaction can mint that piece. Real ConfidentialPool and public AMM, as in ArchiveLiquidity.t.sol.
 contract ArchiveSaleTest is LiquidityHarness {
@@ -37,7 +59,7 @@ contract ArchiveSaleTest is LiquidityHarness {
 
     /// Buy one ticket as `who`, move past the deciding block, draw it; returns the drawn seed.
     function _buyAndDraw(address who) internal returns (uint32 seed) {
-        vm.prank(who);
+        vm.prank(who, who);
         uint256 t = sale.buy{value: PRICE}(1);
         vm.roll(vm.getBlockNumber() + 2);
         sale.draw(type(uint256).max);
@@ -60,27 +82,27 @@ contract ArchiveSaleTest is LiquidityHarness {
         _open();
         sale.setWaveCap(2);
         assertEq(sale.waveRemaining(), 2);
-        vm.prank(buyer);
+        vm.prank(buyer, buyer);
         sale.buy{value: PRICE * 2}(2);
         assertEq(sale.waveRemaining(), 0);
-        vm.prank(other);
+        vm.prank(other, other);
         vm.expectRevert(ArchiveSale.WaveSoldOut.selector);
         sale.buy{value: PRICE}(1);
         sale.setWaveCap(4); // the next wave
-        vm.prank(other);
+        vm.prank(other, other);
         sale.buy{value: PRICE * 2}(2);
-        vm.prank(other);
+        vm.prank(other, other);
         vm.expectRevert(ArchiveSale.WaveSoldOut.selector);
         sale.buy{value: PRICE}(1);
         sale.setWaveCap(0); // no cap: up to the series' size
         assertEq(sale.waveRemaining(), SIZE - 4);
-        vm.prank(other);
+        vm.prank(other, other);
         sale.buy{value: PRICE}(1);
     }
 
     function test_a_wave_cap_cant_go_below_sales_or_above_the_series_and_only_the_artist_sets_it() public {
         _open();
-        vm.prank(buyer);
+        vm.prank(buyer, buyer);
         sale.buy{value: PRICE * 3}(3);
         vm.expectRevert(ArchiveSale.BadWaveCap.selector);
         sale.setWaveCap(2);
@@ -98,13 +120,13 @@ contract ArchiveSaleTest is LiquidityHarness {
         assertEq(sale.price(), 0);
         assertFalse(sale.open());
         assertEq(sale.payout(), address(this));
-        vm.prank(buyer);
+        vm.prank(buyer, buyer);
         vm.expectRevert(ArchiveSale.SaleClosed.selector);
         sale.buy{value: 0}(1);
     }
 
     function test_only_the_artist_runs_the_sale() public {
-        vm.startPrank(other);
+        vm.startPrank(other, other);
         vm.expectRevert(ArchiveSale.NotArtist.selector);
         sale.setPrice(1);
         vm.expectRevert(ArchiveSale.NotArtist.selector);
@@ -116,7 +138,7 @@ contract ArchiveSaleTest is LiquidityHarness {
 
     function test_exact_payment_only() public {
         _open();
-        vm.startPrank(buyer);
+        vm.startPrank(buyer, buyer);
         vm.expectRevert(ArchiveSale.WrongPayment.selector);
         sale.buy{value: PRICE - 1}(1);
         vm.expectRevert(ArchiveSale.WrongPayment.selector);
@@ -131,7 +153,7 @@ contract ArchiveSaleTest is LiquidityHarness {
 
     function test_the_artist_is_paid() public {
         _open();
-        vm.prank(buyer);
+        vm.prank(buyer, buyer);
         sale.buy{value: PRICE * 3}(3);
         address payable studio = payable(makeAddr("studio"));
         sale.setPayout(studio);
@@ -143,10 +165,10 @@ contract ArchiveSaleTest is LiquidityHarness {
 
     function test_sells_out_at_the_series_size() public {
         _open();
-        vm.prank(buyer);
+        vm.prank(buyer, buyer);
         sale.buy{value: PRICE * SIZE}(SIZE);
         assertEq(sale.remaining(), 0);
-        vm.prank(other);
+        vm.prank(other, other);
         vm.expectRevert(ArchiveSale.SoldOut.selector);
         sale.buy{value: PRICE}(1);
     }
@@ -155,7 +177,7 @@ contract ArchiveSaleTest is LiquidityHarness {
 
     function test_the_draw_waits_for_the_next_block() public {
         _open();
-        vm.prank(buyer);
+        vm.prank(buyer, buyer);
         sale.buy{value: PRICE}(1);
         assertEq(sale.draw(10), 0, "the deciding block doesn't exist yet");
         vm.roll(vm.getBlockNumber() + 1);
@@ -171,7 +193,7 @@ contract ArchiveSaleTest is LiquidityHarness {
     function test_every_number_is_drawn_exactly_once() public {
         _open();
         for (uint256 i; i < SIZE; ++i) {
-            vm.prank(i % 2 == 0 ? buyer : other);
+            vm.prank((i % 2 == 0 ? buyer : other), (i % 2 == 0 ? buyer : other));
             sale.buy{value: PRICE}(1);
             vm.roll(vm.getBlockNumber() + 1 + (i % 3));
         }
@@ -189,10 +211,10 @@ contract ArchiveSaleTest is LiquidityHarness {
 
     function test_buying_draws_older_tickets() public {
         _open();
-        vm.prank(buyer);
+        vm.prank(buyer, buyer);
         sale.buy{value: PRICE}(1);
         vm.roll(vm.getBlockNumber() + 2);
-        vm.prank(other);
+        vm.prank(other, other);
         sale.buy{value: PRICE}(1);
         (,, uint32 first,) = sale.ticket(0);
         (,, uint32 second,) = sale.ticket(1);
@@ -200,24 +222,137 @@ contract ArchiveSaleTest is LiquidityHarness {
         assertEq(second, 0, "the new one waits for its own next block");
     }
 
-    /// A ticket nobody draws for 256+ blocks can't use a hash its holder can already see (they could pick the block that
-    /// gives the number they want): it is re-anchored to the next block, then drawn from that block's hash.
-    function test_a_late_draw_reanchors_to_a_fresh_block() public {
+    // ───────────── late draws (audit, December 1) ─────────────
+    // Once a ticket's deciding block exists its number is public, so it must be final: a holder who dislikes it and
+    // doesn't draw must not get a new number by waiting.
+
+    /// Buys ticket 0 at block 1000 (decided by block 1001), and returns the number it gets if drawn right away, without
+    /// drawing it. The EVM and the history contract know the same hash for block 1001, as on mainnet.
+    function _buyDecided() internal returns (uint32 offered) {
         _open();
-        vm.prank(buyer);
+        vm.roll(1000);
+        vm.prank(buyer, buyer);
         sale.buy{value: PRICE}(1);
-        vm.roll(vm.getBlockNumber() + 400); // the deciding block's hash is out of reach
-        uint256 now_ = vm.getBlockNumber();
-        assertEq(sale.draw(1), 0, "nothing drawn from a hash the caller can see");
+        vm.roll(1002);
+        vm.setBlockhash(1001, _history().hashOf(1001));
+        uint256 snap = vm.snapshotState();
+        sale.draw(1);
+        (,, offered,) = sale.ticket(0);
+        vm.revertToState(snap);
+        assertTrue(offered != 0);
+    }
+
+    function _history() internal returns (BlockHistoryStub) {
+        // Foundry's EVM already has the real EIP-2935 contract there, but nothing fills it in tests: swap in the stub.
+        address at = sale.BLOCK_HISTORY();
+        vm.etch(at, address(new BlockHistoryStub()).code);
+        return BlockHistoryStub(payable(at));
+    }
+
+    /// The auditors' scenario: the holder takes the last ticket of a wave, so no other purchase draws it, sees its
+    /// number, waits past the EVM's 256 blocks and draws. They get the same number: it comes from the history contract.
+    function test_a_late_draw_keeps_the_number_its_block_decided() public {
+        _open();
+        sale.setWaveCap(1); // a one-ticket wave: once it's sold, buys revert before they could draw
+        uint32 offered = _buyDecided();
+        vm.prank(other, other);
+        vm.expectRevert(ArchiveSale.WaveSoldOut.selector);
+        sale.buy{value: PRICE}(1);
+
+        vm.roll(1001 + 300);
+        assertEq(blockhash(1001), bytes32(0), "the EVM no longer serves it");
+        uint256 snap = vm.snapshotState();
+        vm.prank(buyer, buyer);
+        assertEq(sale.draw(1), 1);
+        (,, uint32 got,) = sale.ticket(0);
+        assertEq(got, offered, "300 blocks late: same number");
+
+        vm.revertToState(snap);
+        vm.roll(1001 + 8191); // the history contract's last block for it, ~27 hours later
+        sale.draw(1);
+        (,, got,) = sale.ticket(0);
+        assertEq(got, offered, "8191 blocks late: same number");
+    }
+
+    /// Past 8191 blocks the hash is gone everywhere. The ticket then gets a fixed fallback number, the same whenever and
+    /// by whomever it is drawn: waiting gives the holder one known alternative, never a fresh roll.
+    function test_after_the_history_window_a_ticket_gets_a_fixed_fallback_not_a_new_roll() public {
+        _buyDecided();
+        uint32 fallbackSeed = uint32(uint256(keccak256(abi.encode(address(sale), uint256(0), "late"))) % SIZE) + 1;
+        uint32[2] memory got;
+        uint256[2] memory at = [uint256(1001 + 8192), 1001 + 50_000];
+        for (uint256 k; k < 2; ++k) {
+            uint256 snap = vm.snapshotState();
+            vm.roll(at[k]);
+            vm.setBlockhash(at[k] - 1, keccak256(abi.encode("whatever", k))); // recent hashes play no part
+            vm.expectEmit(true, false, false, false, address(sale));
+            emit ArchiveSale.DrawnLate(0);
+            sale.draw(1);
+            (,, got[k],) = sale.ticket(0);
+            vm.revertToState(snap);
+        }
+        assertEq(got[0], fallbackSeed);
+        assertEq(got[1], fallbackSeed, "the same number however late");
+    }
+
+    /// On a chain without the history contract, a ticket past 256 blocks waits (nothing drawn, nothing changed) until
+    /// the fallback applies, rather than being drawn from any later hash.
+    function test_without_the_history_contract_a_late_ticket_waits_for_the_fallback() public {
+        _buyDecided();
+        vm.etch(sale.BLOCK_HISTORY(), "");
+        vm.roll(1001 + 300);
+        assertEq(sale.draw(1), 0);
         (, uint64 boughtAt, uint32 seed,) = sale.ticket(0);
         assertEq(seed, 0);
-        assertEq(boughtAt, now_, "re-anchored to this block");
-        assertEq(sale.draw(1), 0, "and it waits for the next block, like a new purchase");
-        vm.roll(now_ + 2);
+        assertEq(boughtAt, 1000, "the ticket keeps its deciding block");
+        vm.roll(1001 + 8192);
         assertEq(sale.draw(1), 1);
         (,, seed,) = sale.ticket(0);
-        assertTrue(seed >= 1 && seed <= SIZE);
+        assertEq(seed, uint32(uint256(keccak256(abi.encode(address(sale), uint256(0), "late"))) % SIZE) + 1);
+    }
+
+    /// A history read that fails (e.g. starved of gas by the caller) reverts the draw: it never falls through to the
+    /// fallback number.
+    function test_a_failed_history_read_reverts_instead_of_falling_back() public {
+        _buyDecided();
+        vm.etch(sale.BLOCK_HISTORY(), hex"5f5ffd"); // PUSH0 PUSH0 REVERT
+        vm.roll(1001 + 300);
+        vm.expectRevert(ArchiveSale.HistoryUnavailable.selector);
+        sale.draw(1);
+    }
+
+    /// The artist's next wave draws what the last one left pending.
+    function test_a_new_wave_draws_pending_tickets() public {
+        uint32 offered = _buyDecided();
+        sale.setWaveCap(1);
+        (,, uint32 seed,) = sale.ticket(0);
+        assertEq(seed, offered, "drawn by the wave call itself");
         assertEq(sale.drawn(), 1);
+    }
+
+    // ───────────── wallets only (audit, December 1) ─────────────
+
+    /// A piece is minted only from its ticket holder's own transaction (tx.origin), which a contract never is: so a
+    /// contract can't buy, and a ticket can't be handed to one. An EIP-7702 account is a wallet and can.
+    function test_tickets_belong_to_wallets_only() public {
+        _open();
+        ContractBuyer cb = new ContractBuyer();
+        vm.deal(address(cb), 1 ether);
+        vm.prank(buyer, buyer);
+        vm.expectRevert(ArchiveSale.NotAWallet.selector);
+        cb.buy(sale, PRICE);
+
+        _buyAndDraw(buyer);
+        vm.prank(buyer, buyer);
+        vm.expectRevert(ArchiveSale.NotAWallet.selector);
+        sale.transferTicket(0, address(cb));
+
+        address delegated = makeAddr("7702 account");
+        vm.etch(delegated, abi.encodePacked(hex"ef0100", address(0xC0DE)));
+        vm.prank(buyer, buyer);
+        sale.transferTicket(0, delegated);
+        (address holder,,,) = sale.ticket(0);
+        assertEq(holder, delegated);
     }
 
     // ───────────── minting ─────────────
@@ -249,7 +384,7 @@ contract ArchiveSaleTest is LiquidityHarness {
 
     function test_an_undrawn_piece_cannot_be_minted() public {
         _open();
-        vm.prank(buyer);
+        vm.prank(buyer, buyer);
         sale.buy{value: PRICE}(1); // not drawn yet: no piece is anyone's
         for (uint32 s = 1; s <= SIZE; ++s) {
             assertEq(sale.ticketOfSeed(s), 0);
@@ -265,10 +400,10 @@ contract ArchiveSaleTest is LiquidityHarness {
     function test_a_ticket_can_be_handed_on() public {
         _open();
         uint32 seed = _buyAndDraw(buyer);
-        vm.prank(other);
+        vm.prank(other, other);
         vm.expectRevert(ArchiveSale.NotHolder.selector);
         sale.transferTicket(0, other);
-        vm.prank(buyer);
+        vm.prank(buyer, buyer);
         sale.transferTicket(0, other);
         ArchiveEdition piece = _piece(seed);
         bytes32 root = _lpNote(keccak256("lp"));
@@ -279,7 +414,7 @@ contract ArchiveSaleTest is LiquidityHarness {
         vm.prank(other, other);
         _settle(pv);
         assertEq(piece.totalMinted(), 1);
-        vm.prank(other);
+        vm.prank(other, other);
         vm.expectRevert(ArchiveSale.AlreadyMinted.selector);
         sale.transferTicket(0, buyer);
     }

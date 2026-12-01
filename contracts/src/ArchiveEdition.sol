@@ -55,6 +55,7 @@ contract ArchiveEdition is ShieldedEdition {
     error NotOneOfOne();
     error NotYourPiece();
     error HeldUntil(uint256 unlocksAt);
+    error WindowEndsBeforeHold();
 
     uint256 internal constant ONE = 1e18;
 
@@ -71,7 +72,7 @@ contract ArchiveEdition is ShieldedEdition {
     /// @notice If set, the sale (ArchiveSale) that decides who may mint: only the holder of this piece's drawn ticket,
     ///         submitting the mint from their own wallet. address(0) = no sale gate.
     address public immutable SALE;
-    /// @notice Seconds a piece's backing must stay in after mint before the piece can be redeemed (the series: 7 days).
+    /// @notice Seconds a piece's backing must stay in after mint before the piece can be redeemed (the series: 24 hours).
     ///         Backing big, taking the tokens and redeeming at once is not possible; nor is any redeem before then.
     uint64 public immutable MIN_HOLD;
 
@@ -124,6 +125,8 @@ contract ArchiveEdition is ShieldedEdition {
     {
         if (c.bpsPerFile == 0 || c.maxFiles == 0) revert ZeroUnits();
         if (c.seed == 0) revert NoSeed();
+        // A redeem window that closes before the hold ends would lock the backing forever: no moment passes both.
+        if (c.redeemWindow != 0 && c.redeemWindow <= c.minHold) revert WindowEndsBeforeHold();
         LP_POOL_ID = c.lpPoolId;
         BPS_PER_FILE = c.bpsPerFile;
         MAX_FILES = c.maxFiles;

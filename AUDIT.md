@@ -15,11 +15,11 @@ The code under review is a commit of [github.com/mylesdaughtry/archive-contracts
 | File | Code lines | Priority | What it does |
 |---|---|---|---|
 | `contracts/src/ShieldedEdition.sol` | 139 | **high** | Base CDP controller: supply cap, collateral check, mint/close/liquidate/top-up hooks (`onlyPool`), redeem window, `tx.origin` minter gate. |
-| `contracts/src/ArchiveEdition.sol` | 210 | **high** | One piece: LP-share collateral, fee-index snapshot at mint, growth/files/backing views, `MIN_HOLD` before redeem, the sale hooks in `_afterMint`, live `tokenURI()`. |
-| `contracts/src/ArchiveSale.sol` | 202 | **high** | Tickets at a price, the draw (lazy Fisher–Yates on the next block's hash, re-anchored if 256 blocks pass), waves (`waveCap`), `mayMint` / `onPieceMinted` for pieces, artist controls, `withdraw`. |
+| `contracts/src/ArchiveEdition.sol` | 212 | **high** | One piece: LP-share collateral, fee-index snapshot at mint, growth/files/backing views, `MIN_HOLD` before redeem, the sale hooks in `_afterMint`, live `tokenURI()`. |
+| `contracts/src/ArchiveSale.sol` | 228 | **high** | Tickets at a price (wallets only), the draw (lazy Fisher–Yates on the next block's hash, read from EIP-2935's history for 8191 blocks, then a fixed fallback), waves (`waveCap`), `mayMint` / `onPieceMinted` for pieces, artist controls, `withdraw`. |
 | `contracts/src/ArchiveToken.sol` | 52 | **high** | Solady ERC-20 minted only via the sale, once per piece, scaled by backing up to `MAX_SHARES`, plus a reserve share to the artist. |
 | `contracts/src/ArchiveFactory.sol` | 56 | medium | CREATE2 deploys of pieces (salt = artist ‖ seed), `archiveOf(artist, seed)`. |
-| `contracts/script/DeployArchive.s.sol` | 344 | medium | Deploys renderer, factory, sale, token (CREATE2), links the token, deploys 512 pieces 4 per transaction; resumable; refuses mismatched settings. |
+| `contracts/script/DeployArchive.s.sol` | 348 | medium | Deploys renderer, factory, sale, token (CREATE2), links the token, deploys 512 pieces 4 per transaction; resumable; refuses mismatched settings. |
 | `contracts/src/ArchiveRenderer.sol` | 496 | low | View-only on-chain SVG renderer (assembly). Can't move value; worth checking it can't revert or run out of gas for any seed 1–512 / file count. |
 | `mint/app.js`, `mint/tacit-lite.js`, `mint/chain.js`, `mint/config.js` | ~830 (JS) | optional | Not in the public repository (shared on request). The mint page: wallet connection, Tacit sign-in (the signature *is* the user's Tacit key), proof requests, the zap transaction, and the redeem (proof data rebuilt from the mint's block). |
 
@@ -66,8 +66,11 @@ Solady; forge-std. `ShieldedEditionFactory.sol` and the `art/` folder aren't use
 - **`tx.origin` gate.** A contract the ticket holder calls while their drawn piece is unminted could submit a settle
   that mints it to someone else (who must put up the backing). The loss is the ticket; the page tells holders to mint
   promptly.
-- **Randomness** comes from the next block's hash: a block proposer could bias it. A ticket not drawn within 256 blocks
-  is re-anchored to a fresh block rather than using a hash the caller can see.
+- **Randomness** comes from the next block's hash: a block proposer could bias it. The hash is read from the EVM for 256
+  blocks, then from EIP-2935's history contract for 8191 (~27 h), so a late draw gets the same number. A ticket nobody
+  draws for longer gets a fixed fallback number (known in advance, never a fresh roll): its holder can at most prefer
+  that one known number by keeping everyone from drawing for 27 hours, which every purchase, every new wave and the
+  artist's `draw` call prevent.
 - **Relay dependence.** Mints need Tacit's relay to prove `wrapcdpmint` (it does today) within its daily budget; top-ups
   are refused by the relay for non-cBTC collateral, so pieces can't be backed later.
 - **Privacy.** Mints and redeems are public (a 1-of-1 is a "crowd of one"); ownership and transfers are private.
@@ -79,17 +82,33 @@ An independent review of the December 1 changes (token, sale hooks, waves, deplo
 smaller issues; all four are fixed and covered by tests:
 1. `setToken` accepted any address and could never be undone (a wrong link would brick every mint) → it now requires
    an `ArchiveToken` whose `SALE` is this sale.
-2. A ticket drawn 256+ blocks late used a hash its holder could see in advance → re-anchored to a fresh block.
+2. A ticket drawn 256+ blocks late used a hash its holder could see in advance → re-anchored to a fresh block
+   (superseded: the second review showed the re-anchor itself was a re-roll; see below).
 3. A resumed deploy didn't check existing pieces' settings → it now refuses a mismatch.
 4. A rerun reset a price or wave changed by hand → price and first wave apply only before the sale starts.
+
+A second, automated review (IMD, December 1, of commit `438f7db`: flow, economics, math; the permissions reviewer
+couldn't clone) found no way to steal, lose or freeze backing, and confirmed with failing tests:
+1. **Medium: a holder could re-roll their number.** It's public once the deciding block exists; declining it by not
+   drawing for 256 blocks got a re-anchor and a fresh number → the hash now comes from EIP-2935's history contract for
+   8191 blocks, then a fixed fallback (no fresh roll); a failed history read reverts rather than falling back (no
+   gas-starving into the fallback); `setWaveCap` draws pending tickets. Tests: `ArchiveSale.t.sol` "late draws", and a
+   fork test of the live history contract.
+2. **Low: a redeem window shorter than the hold would lock the backing forever** (not the shipped settings) → the
+   `ArchiveEdition` constructor and the deploy script's preflight refuse `0 < REDEEM_WINDOW <= MIN_HOLD`.
+3. **Low: a contract wallet's ticket could never be minted** (the mint checks `tx.origin`) → `buy` requires
+   `msg.sender == tx.origin`, and `transferTicket` only hands tickets to plain wallets or EIP-7702 accounts.
+4. **Info: docs disagreed with the settings** (hold "7 days", token cap "1.85B shares ≈ 1 ETH") → corrected to 24 hours
+   and 9.25B shares ≈ 5 ETH (up to 10M + 2.5M reserve tokens per piece); the script's default cap is now 1,000× the
+   minimum.
 
 ## Tests
 
 ```
 cd contracts
-forge test                                                   # 80 pass (local)
+forge test                                                   # 86 pass (local)
 RENDERER_PARITY_ALL=true forge test --match-path test/ArchiveRenderer.t.sol   # renderer = JS art for all 512 seeds
-MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'          # 13 pass on a mainnet fork (block 26,529,800)
+MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'          # 14 pass on a mainnet fork (block 26,529,800)
 ```
 
 - Local tests deploy Tacit's real `ConfidentialPool` and public AMM source; the SP1 verifier is the only stand-in.

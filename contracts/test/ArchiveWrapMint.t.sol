@@ -58,7 +58,7 @@ contract ArchiveWrapMintTest is LiquidityHarness {
         sale.setPrice(0.1 ether);
         sale.setOpen(true);
         vm.deal(buyer, 1 ether);
-        vm.prank(buyer);
+        vm.prank(buyer, buyer);
         sale.buy{value: 0.1 ether}(1);
         vm.roll(vm.getBlockNumber() + 2);
         sale.draw(1);
@@ -66,7 +66,7 @@ contract ArchiveWrapMintTest is LiquidityHarness {
 
         // 2. Provide liquidity and shield the shares with the proof's commit.
         _fund(buyer, 1_000_000, 200_000);
-        vm.startPrank(buyer);
+        vm.startPrank(buyer, buyer);
         amm.createPairAndAddLiquidityPublic(TAC, ETH, FEE, 1_000_000, 200_000, 0, 0, buyer);
         bytes32 depositId = pool.shieldShares(poolId, SHARES_PER_ARCHIVE, vm.parseJsonBytes32(op, ".depositCommit"));
         vm.stopPrank();

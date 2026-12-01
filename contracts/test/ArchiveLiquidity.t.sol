@@ -314,7 +314,7 @@ contract ArchiveLiquidityTest is LiquidityHarness {
     }
 
     /// A piece must stay backed for MIN_HOLD after mint: a redeem before then is refused (and says when it unlocks), after
-    /// it goes through. The series uses 7 days.
+    /// it goes through. The series uses 24 hours.
     function test_a_piece_cant_be_redeemed_before_its_minimum_hold() public {
         ArchiveEdition.Config memory c = _config(1, poolId, 58);
         c.minHold = 7 days;
@@ -332,6 +332,25 @@ contract ArchiveLiquidityTest is LiquidityHarness {
         _redeem(a, nu);
         assertEq(a.totalRedeemed(), 1, "redeemable from the moment the hold ends");
         assertEq(a.unlocksAt(), 0);
+    }
+
+    /// Audit, December 1: a redeem window that ends before the hold would lock the backing for good (before the hold the
+    /// close reverts HeldUntil, after the window NotRedeemable). Such a piece can't be deployed; a longer window works.
+    function test_a_redeem_window_that_ends_before_the_hold_is_refused() public {
+        ArchiveEdition.Config memory c = _config(1, poolId, 59);
+        c.minHold = 1 days;
+        c.redeemWindow = 1 hours;
+        vm.expectRevert(ArchiveEdition.WindowEndsBeforeHold.selector);
+        factory.create(c, NAME, DESCRIPTION, "", "short");
+        c.redeemWindow = 1 days; // closes the second the hold ends: no time to redeem either
+        vm.expectRevert(ArchiveEdition.WindowEndsBeforeHold.selector);
+        factory.create(c, NAME, DESCRIPTION, "", "equal");
+        c.redeemWindow = 2 days;
+        ArchiveEdition a = factory.create(c, NAME, DESCRIPTION, "<svg xmlns='http://www.w3.org/2000/svg'/>", "ok");
+        bytes32 nu = _mintArchive(a);
+        vm.warp(a.unlocksAt());
+        _redeem(a, nu);
+        assertEq(a.totalRedeemed(), 1, "redeemable between the hold's end and the window's");
     }
 
     function test_trading_fees_grow_the_backing_and_the_art() public {

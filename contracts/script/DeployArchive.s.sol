@@ -142,7 +142,7 @@ contract DeployArchive is Script {
         s.tokenName = vm.envOr("TOKEN_NAME", string("Archive"));
         s.tokenSymbol = vm.envOr("TOKEN_SYMBOL", string("ARCHV"));
         s.tokenPerMinimum = vm.envOr("TOKEN_PER_MINIMUM", uint256(10_000 ether));
-        s.tokenMaxShares = vm.envOr("TOKEN_MAX_SHARES", s.sharesPerPiece * 26);
+        s.tokenMaxShares = vm.envOr("TOKEN_MAX_SHARES", s.sharesPerPiece * 1000); // 1,000 × the minimum (≈ 5 ETH)
         s.tokenReserveBps = vm.envOr("TOKEN_RESERVE_BPS", uint256(2_500));
     }
 
@@ -156,6 +156,10 @@ contract DeployArchive is Script {
         require(s.firstSeed >= 1 && s.firstSeed <= s.lastSeed && s.lastSeed <= s.seriesSize, "seeds must be within 1..SERIES_SIZE");
         require(s.seriesSize >= 1 && s.seriesSize <= 512, "SERIES_SIZE must be 1..512");
         require(s.chunk >= 1, "CHUNK must be at least 1");
+        require(
+            s.redeemWindow == 0 || s.redeemWindow > s.minHold,
+            "REDEEM_WINDOW must be 0 (no limit) or longer than MIN_HOLD: otherwise no piece could ever be redeemed"
+        );
         require(!(s.useSale && s.minter != address(0)), "MINTER and the sale both gate minting: use one (USE_SALE=false)");
         if (s.useToken) {
             require(s.tokenMaxShares >= s.sharesPerPiece, "TOKEN_MAX_SHARES is below SHARES_PER_PIECE");
