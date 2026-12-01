@@ -25,8 +25,7 @@ to check, known limits and how to run the tests. [`contracts/README.md`](contrac
 ```bash
 git clone --recurse-submodules https://github.com/mylesdaughtry/archive-contracts
 cd archive-contracts/contracts
-FOUNDRY_OFFLINE=false forge build   # first time only: fetches solc 0.8.36
-forge test
+forge test   # the first run downloads solc 0.8.36
 ```
 
 Fork tests: `MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'`.

@@ -4,7 +4,6 @@ test = "test"
 out = "out"
 libs = ["lib"]
 solc = "0.8.36"
-offline = true
 fs_permissions = [{ access = "read", path = "./fixtures" }, { access = "read-write", path = "./deployments" }]
 via_ir = true
 optimizer = true

@@ -115,7 +115,7 @@ lib/tacit-repo  github.com/z0r0z/tacit          @ 71237ffffe
 lib/tacit    -> tacit-repo/contracts            (symlink; the remappings read tacit/src and tacit/test)
 ```
 
-solc 0.8.36 (`FOUNDRY_OFFLINE=false forge build` once installs it; `foundry.toml` is otherwise offline).
+solc 0.8.36 (forge downloads it on the first build).
 
 ```
 forge test                                                   # 80 pass; 13 fork + 16 full-parity tests skip
