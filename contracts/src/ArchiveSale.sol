@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.36;
+
+interface IArchiveFactoryView {
+    function archiveOf(address artist, uint32 seed) external view returns (address);
+}
+
+interface IArchivePiece {
+    function SEED() external view returns (uint32);
+    function COLLATERAL_PER_UNIT() external view returns (uint256);
+}
+
+interface IArchiveTokenReward {
+    function reward(address minter, uint256 shares, uint256 minShares) external;
+}
+
+/// @title ArchiveSale
+/// @notice The paid, random mint for one artist's Archive series (N° 001–SIZE).
+///
+///         1. **Buy.** A collector pays `price` per ticket. The ETH is the artist's (`withdraw`).
+///         2. **Draw.** Once the block after the purchase exists, its hash picks a random number that hasn't been
+///            drawn yet. Nobody knows it when buying, the buyer included, so nobody can choose. Tickets are drawn
+///            strictly in purchase order; anyone can call `draw`, and every `buy` draws older pending tickets first.
+///         3. **Mint.** The ticket holder mints that piece through Tacit. A Tacit mint names its piece before it is
+///            sent, which is why the number is drawn first. Each piece asks this contract (`mayMint`) and accepts
+///            only a mint submitted by its ticket holder's own wallet (`tx.origin`).
+///         Waves (optional): `waveCap` is how many tickets may be sold so far. The artist raises it wave by wave (e.g.
+///         128, then 256, …) so sales never outrun the proofs Tacit's relay can make in a day; 0 = no cap.
+///         4. **Token (optional).** If the artist linked an ArchiveToken before the first mint, every mint also mints
+///            the collector's tokens, scaled by the piece's backing (see ArchiveToken).
+///
+///         The draw is a shuffle without a list: `_slot[i]` is 0 until touched, meaning "number i + 1", so the series
+///         costs nothing to set up. If nobody draws a ticket within 256 blocks of the block that decides it (~50
+///         minutes), that hash is gone: the next draw call re-anchors the ticket to the following block instead (never
+///         a hash the caller can already see), so a late draw only delays it. The mint page draws right after each
+///         purchase, and anyone (an artist's bot) can draw pending tickets.
+contract ArchiveSale {
+    error NotArtist();
+    error SaleClosed();
+    error WrongPayment();
+    error SoldOut();
+    error NotHolder();
+    error UnknownTicket();
+    error AlreadyMinted();
+    error ZeroAddress();
+    error NotPiece();
+    error TokenLocked();
+    error WaveSoldOut();
+    error BadWaveCap();
+    error BadToken();
+
+    event Bought(uint256 indexed ticket, address indexed holder, uint256 price);
+    event Drawn(uint256 indexed ticket, uint32 indexed seed, address indexed holder);
+    event TicketTransferred(uint256 indexed ticket, address indexed from, address indexed to);
+    event PriceSet(uint256 price);
+    event OpenSet(bool open);
+    event PayoutSet(address payout);
+    event Withdrawn(address to, uint256 amount);
+    event TokenLinked(address token);
+    event WaveCapSet(uint256 cap);
+    event TicketReanchored(uint256 indexed ticket, uint256 atBlock);
+    event PieceMinted(uint32 indexed seed, address indexed minter, uint256 shares);
+
+    struct Ticket {
+        address holder;
+        uint64 boughtAt; // block number of the purchase; the next block's hash draws it
+        uint32 seed; // 0 until drawn
+    }
+
+    /// @notice The factory that made the series, and the artist whose pieces these are.
+    IArchiveFactoryView public immutable FACTORY;
+    address public immutable ARTIST;
+    /// @notice Pieces in the series: N° 001 to N° SIZE.
+    uint32 public immutable SIZE;
+
+    uint256 public price;
+    bool public open;
+    address public payout;
+    /// @notice ETH paid in and not yet withdrawn.
+    uint256 public owed;
+
+    Ticket[] internal _tickets;
+    /// @notice Tickets drawn so far (they are drawn in order, so this is also the next ticket to draw).
+    uint256 public drawn;
+    /// @notice ticket index + 1 holding each drawn seed (0 = not drawn yet).
+    mapping(uint32 seed => uint256) public ticketOfSeed;
+    mapping(uint256 => uint32) internal _slot;
+    /// @notice Tickets that may be sold so far, for selling in waves (0 = no cap beyond SIZE).
+    uint256 public waveCap;
+    /// @notice The series' ArchiveToken (0 = none). Linked once, before the first mint.
+    address public token;
+    /// @notice Pieces minted so far, and which.
+    uint256 public mintedCount;
+    mapping(uint32 seed => bool) public mintedSeed;
+
+    modifier onlyArtist() {
+        if (msg.sender != ARTIST) revert NotArtist();
+        _;
+    }
+
+    /// @dev Starts closed at price 0: the artist sets the price and opens it. Keeping the price out of the constructor
+    ///      keeps this contract's CREATE2 address independent of it.
+    constructor(address factory, address artist, uint32 size) {
+        if (factory == address(0) || artist == address(0)) revert ZeroAddress();
+        FACTORY = IArchiveFactoryView(factory);
+        ARTIST = artist;
+        SIZE = size;
+        payout = artist;
+    }
+
+    // ───────────── collectors ─────────────
+
+    /// @notice Buy `n` tickets at `price` each. Each will be drawn a random number from the block after this one.
+    function buy(uint256 n) external payable returns (uint256 first) {
+        if (!open) revert SaleClosed();
+        if (n == 0 || msg.value != price * n) revert WrongPayment();
+        if (_tickets.length + n > SIZE) revert SoldOut();
+        if (waveCap != 0 && _tickets.length + n > waveCap) revert WaveSoldOut();
+        _drawReady(8);
+        first = _tickets.length;
+        for (uint256 i; i < n; ++i) {
+            _tickets.push(Ticket({holder: msg.sender, boughtAt: uint64(block.number), seed: 0}));
+            emit Bought(first + i, msg.sender, price);
+        }
+        owed += msg.value;
+    }
+
+    /// @notice Draw up to `max` pending tickets whose deciding block exists. Anyone may call it.
+    function draw(uint256 max) external returns (uint256 count) {
+        return _drawReady(max);
+    }
+
+    /// @notice Hand a ticket (drawn or not) to another wallet, which will then be the one allowed to mint it.
+    function transferTicket(uint256 ticket, address to) external {
+        if (ticket >= _tickets.length) revert UnknownTicket();
+        if (to == address(0)) revert ZeroAddress();
+        Ticket storage t = _tickets[ticket];
+        if (t.holder != msg.sender) revert NotHolder();
+        if (t.seed != 0 && _minted(t.seed)) revert AlreadyMinted();
+        t.holder = to;
+        emit TicketTransferred(ticket, msg.sender, to);
+    }
+
+    // ───────────── the pieces ─────────────
+
+    /// @notice Asked by a piece during its mint: may `minter` (the mint's tx.origin) mint the calling piece?
+    ///         Only the genuine piece for a drawn seed gets a yes, and only for that ticket's holder.
+    function mayMint(address minter) external view returns (bool) {
+        uint32 seed = IArchivePiece(msg.sender).SEED();
+        if (seed == 0 || seed > SIZE || FACTORY.archiveOf(ARTIST, seed) != msg.sender) return false;
+        uint256 t = ticketOfSeed[seed];
+        return t != 0 && _tickets[t - 1].holder == minter;
+    }
+
+    /// @notice Told by a piece right after `mayMint` said yes: records the mint and mints the collector's tokens.
+    function onPieceMinted(address minter, uint256 shares) external {
+        // Read the caller's seed without trusting it to be a piece: a wallet or any other contract gets NotPiece.
+        (bool ok, bytes memory r) = msg.sender.staticcall(abi.encodeCall(IArchivePiece.SEED, ()));
+        if (!ok || r.length != 32) revert NotPiece();
+        uint256 raw = abi.decode(r, (uint256));
+        uint32 seed = uint32(raw);
+        if (raw != seed || seed == 0 || seed > SIZE || FACTORY.archiveOf(ARTIST, seed) != msg.sender) revert NotPiece();
+        if (mintedSeed[seed]) revert AlreadyMinted(); // a 1-of-1 mints once; never reward twice
+        mintedSeed[seed] = true;
+        ++mintedCount;
+        emit PieceMinted(seed, minter, shares);
+        address t = token;
+        if (t != address(0)) IArchiveTokenReward(t).reward(minter, shares, IArchivePiece(msg.sender).COLLATERAL_PER_UNIT());
+    }
+
+    // ───────────── the artist ─────────────
+
+    /// @notice Link the series' token. Once, and only before the first mint, so every collector is treated the same.
+    function setToken(address t) external onlyArtist {
+        if (token != address(0) || mintedCount != 0) revert TokenLocked();
+        if (t == address(0)) revert ZeroAddress();
+        // A wrong link could never be undone and would make every mint revert, so only a token whose SALE is this sale
+        // (an ArchiveToken built for it) is accepted: not a typo, an address with no code, or another series' token.
+        (bool ok, bytes memory r) = t.staticcall(abi.encodeWithSignature("SALE()"));
+        if (t.code.length == 0 || !ok || r.length != 32 || abi.decode(r, (address)) != address(this)) revert BadToken();
+        token = t;
+        emit TokenLinked(t);
+    }
+
+    function setPrice(uint256 p) external onlyArtist {
+        price = p;
+        emit PriceSet(p);
+    }
+
+    /// @notice Start or raise a wave: tickets may be sold up to `cap` in all (0 lifts the cap). Never below what's sold.
+    function setWaveCap(uint256 cap) external onlyArtist {
+        if (cap != 0 && (cap < _tickets.length || cap > SIZE)) revert BadWaveCap();
+        waveCap = cap;
+        emit WaveCapSet(cap);
+    }
+
+    function setOpen(bool o) external onlyArtist {
+        open = o;
+        emit OpenSet(o);
+    }
+
+    function setPayout(address p) external onlyArtist {
+        if (p == address(0)) revert ZeroAddress();
+        payout = p;
+        emit PayoutSet(p);
+    }
+
+    /// @notice Send everything owed to `payout`.
+    function withdraw() external {
+        uint256 amount = owed;
+        owed = 0;
+        (bool ok,) = payout.call{value: amount}("");
+        require(ok, "payout refused ETH");
+        emit Withdrawn(payout, amount);
+    }
+
+    // ───────────── views ─────────────
+
+    function ticketCount() external view returns (uint256) {
+        return _tickets.length;
+    }
+
+    function ticket(uint256 i) external view returns (address holder, uint64 boughtAt, uint32 seed, bool minted) {
+        if (i >= _tickets.length) revert UnknownTicket();
+        Ticket memory t = _tickets[i];
+        return (t.holder, t.boughtAt, t.seed, t.seed != 0 && _minted(t.seed));
+    }
+
+    /// @notice Tickets still for sale in the current wave (the whole series if there's no wave cap).
+    function waveRemaining() external view returns (uint256) {
+        uint256 cap = waveCap == 0 ? SIZE : waveCap;
+        return cap - _tickets.length;
+    }
+
+    /// @notice Numbers not yet sold (tickets bought but not drawn already count as sold).
+    function remaining() external view returns (uint256) {
+        return SIZE - _tickets.length;
+    }
+
+    /// @notice The piece contract for a seed.
+    function pieceOf(uint32 seed) public view returns (address) {
+        return FACTORY.archiveOf(ARTIST, seed);
+    }
+
+    // ───────────── internals ─────────────
+
+    function _drawReady(uint256 max) internal returns (uint256 count) {
+        uint256 i = drawn;
+        uint256 end = _tickets.length;
+        while (i < end && count < max) {
+            Ticket storage t = _tickets[i];
+            if (block.number <= uint256(t.boughtAt) + 1) break; // its deciding block doesn't exist yet
+            bytes32 h = blockhash(uint256(t.boughtAt) + 1);
+            if (h == bytes32(0)) {
+                // Undrawn for over 256 blocks, so its deciding hash is gone. Using a recent hash would let the caller
+                // choose the block (and so the number); instead the ticket is re-anchored to the next block, which
+                // nobody can know yet, and drawing stops here (tickets are drawn in order).
+                t.boughtAt = uint64(block.number);
+                emit TicketReanchored(i, block.number);
+                break;
+            }
+            uint256 left = SIZE - i; // numbers not yet drawn
+            uint256 pick = uint256(keccak256(abi.encode(h, address(this), i))) % left;
+            uint32 seed = uint32(_take(pick, left));
+            t.seed = seed;
+            ticketOfSeed[seed] = i + 1;
+            emit Drawn(i, seed, t.holder);
+            ++i;
+            ++count;
+        }
+        drawn = i;
+    }
+
+    /// @dev Fisher–Yates over 1..SIZE with lazy slots: take position `pick` of the `left` numbers still in the hat.
+    function _take(uint256 pick, uint256 left) internal returns (uint256 seed) {
+        uint256 last = left - 1;
+        seed = _at(pick);
+        if (pick != last) _slot[pick] = _at(last);
+        delete _slot[last];
+    }
+
+    function _at(uint256 i) internal view returns (uint32) {
+        uint32 v = _slot[i];
+        return v == 0 ? uint32(i + 1) : v;
+    }
+
+    function _minted(uint32 seed) internal view returns (bool) {
+        address piece = FACTORY.archiveOf(ARTIST, seed);
+        if (piece == address(0)) return false;
+        (bool ok, bytes memory ret) = piece.staticcall(abi.encodeWithSignature("totalMinted()"));
+        return ok && ret.length == 32 && abi.decode(ret, (uint256)) != 0;
+    }
+}

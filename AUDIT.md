@@ -1,0 +1,109 @@
+# Archive: audit brief
+
+Archive is a series of 512 NFTs (1-of-1s) that live inside Tacit's private pool on Ethereum mainnet. Each piece is its
+own small contract that Tacit's `ConfidentialPool` treats as a **CDP controller**: minting a piece is opening a Tacit
+CDP position whose collateral is TAC/cETH LP shares (the "backing") and whose debt is one unit of the piece's own
+private asset (the NFT, held as a private note). The controller can only accept or reject what the pool asks; it never
+holds funds. A paid sale (tickets, a block-hash random draw, waves) decides who may mint which piece, and every mint
+also mints a plain ERC-20 reward to the minter.
+
+The code under review is a commit of [github.com/mylesdaughtry/archive-contracts](https://github.com/mylesdaughtry/archive-contracts)
+(a folder copy carries `AUDIT-SHA256.txt` instead: the SHA-256 of every in-scope file). Tacit is at commit `71237ff`.
+
+## Scope
+
+| File | Code lines | Priority | What it does |
+|---|---|---|---|
+| `contracts/src/ShieldedEdition.sol` | 139 | **high** | Base CDP controller: supply cap, collateral check, mint/close/liquidate/top-up hooks (`onlyPool`), redeem window, `tx.origin` minter gate. |
+| `contracts/src/ArchiveEdition.sol` | 210 | **high** | One piece: LP-share collateral, fee-index snapshot at mint, growth/files/backing views, `MIN_HOLD` before redeem, the sale hooks in `_afterMint`, live `tokenURI()`. |
+| `contracts/src/ArchiveSale.sol` | 202 | **high** | Tickets at a price, the draw (lazy Fisher–Yates on the next block's hash, re-anchored if 256 blocks pass), waves (`waveCap`), `mayMint` / `onPieceMinted` for pieces, artist controls, `withdraw`. |
+| `contracts/src/ArchiveToken.sol` | 52 | **high** | Solady ERC-20 minted only via the sale, once per piece, scaled by backing up to `MAX_SHARES`, plus a reserve share to the artist. |
+| `contracts/src/ArchiveFactory.sol` | 56 | medium | CREATE2 deploys of pieces (salt = artist ‖ seed), `archiveOf(artist, seed)`. |
+| `contracts/script/DeployArchive.s.sol` | 344 | medium | Deploys renderer, factory, sale, token (CREATE2), links the token, deploys 512 pieces 4 per transaction; resumable; refuses mismatched settings. |
+| `contracts/src/ArchiveRenderer.sol` | 496 | low | View-only on-chain SVG renderer (assembly). Can't move value; worth checking it can't revert or run out of gas for any seed 1–512 / file count. |
+| `mint/app.js`, `mint/tacit-lite.js`, `mint/chain.js`, `mint/config.js` | ~830 (JS) | optional | Not in the public repository (shared on request). The mint page: wallet connection, Tacit sign-in (the signature *is* the user's Tacit key), proof requests, the zap transaction, and the redeem (proof data rebuilt from the mint's block). |
+
+**Out of scope (external, assumed correct):** Tacit's `ConfidentialPool`, SP1 proof program, relay and router;
+Solady; forge-std. `ShieldedEditionFactory.sol` and the `art/` folder aren't used by the series.
+
+## How it works
+
+- **Mint.** The collector buys a ticket (`ArchiveSale.buy`), the next block's hash draws their number (`draw`), then
+  one transaction: Tacit's router swaps ETH→TAC, adds liquidity, shields the LP shares, and settles one proof
+  (`OP_WRAP_CDP_MINT`). The pool calls `ShieldedEdition.onCdpMint` → `ArchiveEdition._afterMint`, which requires
+  `ArchiveSale.mayMint(tx.origin)` (the ticket holder) and then calls `ArchiveSale.onPieceMinted(tx.origin, shares)`,
+  which records the mint once and calls `ArchiveToken.reward`.
+- **Hold and redeem.** `onCdpClose` → `_beforeRedeem` refuses until `MIN_HOLD` (24 h) after mint; the holder burns the
+  note and signs with the position key; the pool releases the LP shares to them.
+- **Transfer / sale / gift** are pool-only operations on the private note; no controller is called.
+- **Art** follows the pool's fee index (`sqrt(rA·rB)/totalShares`) since the piece's mint: one file per 1%.
+
+## Roles and trust
+
+- **Pool** (`POOL`): the only caller of the CDP hooks.
+- **Artist** (deployer): sets the sale's price, open/closed, wave cap and payout; links the token once, before any mint.
+  Also chooses every piece's config at deploy (it can deploy any seed with any settings until that seed exists).
+- **Anyone:** `draw`, `withdraw` (pays the payout address only), mint if they hold the drawn ticket.
+- **`tx.origin`:** the pool doesn't tell the controller who receives the mint, so the sale binds a mint to the ticket
+  holder's own transaction.
+
+## Properties we want confirmed
+
+1. Each piece mints at most once (`MAX_SUPPLY = 1`; redeemed units can't be re-minted).
+2. Only the holder of a piece's drawn ticket can mint it, and only a genuine piece of this series can use the sale.
+3. Tokens are minted only through a real backed mint, at most once per piece, never more than the cap allows.
+4. A minted piece's backing can be redeemed by note + position key after the hold, and by nobody else; no path lets the
+   artist, the sale or the token touch it.
+5. A hook can't be made to revert a mint that should succeed (e.g. through the token or sale), except as documented.
+6. The draw can't be chosen or predicted by the buyer (see the known limits), and every number is drawn once.
+7. Waves: no ticket is sold past `waveCap`; the cap can't drop below what's sold.
+8. Sale ETH only ever goes to `payout`.
+9. The deploy script never links a wrong token, never mixes settings across a resumed run, and every transaction fits
+   EIP-7825's 2^24 gas cap after forge's padding.
+
+## Known limits (accepted, documented)
+
+- **`tx.origin` gate.** A contract the ticket holder calls while their drawn piece is unminted could submit a settle
+  that mints it to someone else (who must put up the backing). The loss is the ticket; the page tells holders to mint
+  promptly.
+- **Randomness** comes from the next block's hash: a block proposer could bias it. A ticket not drawn within 256 blocks
+  is re-anchored to a fresh block rather than using a hash the caller can see.
+- **Relay dependence.** Mints need Tacit's relay to prove `wrapcdpmint` (it does today) within its daily budget; top-ups
+  are refused by the relay for non-cBTC collateral, so pieces can't be backed later.
+- **Privacy.** Mints and redeems are public (a 1-of-1 is a "crowd of one"); ownership and transfers are private.
+- **The token** is speculative: nothing backs it; it trades only if a pool is opened for it.
+
+## Already reviewed
+
+An independent review of the December 1 changes (token, sale hooks, waves, deploy script) found one real bug and three
+smaller issues; all four are fixed and covered by tests:
+1. `setToken` accepted any address and could never be undone (a wrong link would brick every mint) → it now requires
+   an `ArchiveToken` whose `SALE` is this sale.
+2. A ticket drawn 256+ blocks late used a hash its holder could see in advance → re-anchored to a fresh block.
+3. A resumed deploy didn't check existing pieces' settings → it now refuses a mismatch.
+4. A rerun reset a price or wave changed by hand → price and first wave apply only before the sale starts.
+
+## Tests
+
+```
+cd contracts
+forge test                                                   # 80 pass (local)
+RENDERER_PARITY_ALL=true forge test --match-path test/ArchiveRenderer.t.sol   # renderer = JS art for all 512 seeds
+MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'          # 13 pass on a mainnet fork (block 26,529,800)
+```
+
+- Local tests deploy Tacit's real `ConfidentialPool` and public AMM source; the SP1 verifier is the only stand-in.
+- Several tests settle the **exact output of Tacit's pinned proof program** (mainnet ELF, sha256 `f7bc327d…`) for this
+  code's own pieces: the mint, an LP-backed mint, and a piece's whole life (transfer, OTC sale, stealth gift, redeem).
+  `tools/` has the generators and execute-only runners.
+- One real Groth16 proof from Tacit's live relay settled through mainnet's real verifier on a fork (November 30).
+
+## Build
+
+solc 0.8.36, via-IR, optimizer runs 1, `bytecode_hash = "none"`, no CBOR metadata (`contracts/foundry.toml`).
+`contracts/build/verify/*.standard-input.json` recompile to exactly the bytecode in `contracts/build/bytecode/`.
+
+## Deploy settings (contracts/script/archive.env)
+
+Minimum backing 9.25M LP shares (≈ 0.005 ETH), one file per +1% earned, ticket $5 in ETH, first wave 128, hold 24 h,
+token 10,000 per piece at the minimum, counted up to 9.25B shares (≈ 5 ETH), 25% reserve to the artist.

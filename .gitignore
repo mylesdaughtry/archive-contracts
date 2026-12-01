@@ -1,0 +1,18 @@
+# This repository publishes the contracts and the audit brief only.
+# Everything else in this folder (art, mint page, handoff and launch docs) stays local.
+/*
+!/.gitignore
+!/.gitmodules
+!/README.md
+!/AUDIT.md
+!/contracts/
+
+# Build output and local-only tooling
+/contracts/out/
+/contracts/cache/
+/contracts/broadcast/
+/contracts/lib/tacit-node/
+/contracts/tools/guest-exec/target/
+/contracts/deployments/*
+!/contracts/deployments/README.md
+.DS_Store

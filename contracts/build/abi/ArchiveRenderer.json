@@ -1,0 +1,31 @@
+[
+  {
+    "type": "function",
+    "name": "tokenSvg",
+    "inputs": [
+      {
+        "name": "seed",
+        "type": "uint32",
+        "internalType": "uint32"
+      },
+      {
+        "name": "files",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "earnedBps",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "string",
+        "internalType": "string"
+      }
+    ],
+    "stateMutability": "pure"
+  }
+]

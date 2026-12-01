@@ -1,0 +1,22 @@
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = ["lib"]
+solc = "0.8.36"
+offline = true
+fs_permissions = [{ access = "read", path = "./fixtures" }, { access = "read-write", path = "./deployments" }]
+via_ir = true
+optimizer = true
+optimizer_runs = 1
+# A whole-series script run or test uses ~1.1B gas (512 pieces, ~2.1M each); every real transaction stays under
+# EIP-7825's 2^24 cap. The default 2^30 would stop the simulation partway.
+gas_limit = 4000000000
+bytecode_hash = "none"
+cbor_metadata = false
+remappings = [
+  "forge-std/=lib/forge-std/src/",
+  "solady/=lib/solady/src/",
+  "tacit/=lib/tacit/src/",
+  "tacit-test/=lib/tacit/test/",
+]
