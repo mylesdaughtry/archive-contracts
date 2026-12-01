@@ -108,11 +108,12 @@ no privacy leak; later owners of the piece get nothing from it.
 
 ## Setup
 
+The dependencies are copied into `lib/` (see `lib/README.md`), so a plain clone builds:
+
 ```
-lib/forge-std   github.com/foundry-rs/forge-std @ 15b2df92a0
-lib/solady      github.com/Vectorized/solady    @ ca783f2414 (v0.1.27)
-lib/tacit-repo  github.com/z0r0z/tacit          @ 71237ffffe
-lib/tacit    -> tacit-repo/contracts            (symlink; the remappings read tacit/src and tacit/test)
+lib/forge-std   github.com/foundry-rs/forge-std @ 15b2df92a0             src/
+lib/solady      github.com/Vectorized/solady    @ ca783f2414 (v0.1.27)   src/
+lib/tacit       github.com/z0r0z/tacit          @ 71237ffffe             the contracts/ files the build reads
 ```
 
 solc 0.8.36 (forge downloads it on the first build).
@@ -133,8 +134,9 @@ An Archive's address is part of what the proof program commits to, so any change
 arguments or the test setup moves the address and the fixture must be rebuilt:
 
 1. The generator only needs `@noble/hashes@1.8.0` and `@noble/secp256k1@2.3.0` (Tacit's lockfile versions). Install
-   them in their own folder (`lib/tacit-node`: `npm init -y && npm i --ignore-scripts <both>`), symlink
-   `lib/tacit-repo/node_modules` to its `node_modules`, and copy the generator into `lib/tacit-repo/tests/`.
+   them in their own folder (`upstream/tacit-node`: `npm init -y && npm i --ignore-scripts <both>`), clone Tacit at
+   `71237ff` to `upstream/tacit-repo`, symlink its `node_modules` to `../tacit-node/node_modules`, and copy the
+   generator into `upstream/tacit-repo/tests/`. (`upstream/` is git-ignored.)
 2. `CONTROLLER=<archive address> COLL_ASSET=<lpShareId> [CHAIN_BINDING=…] [COLL_VALUE=…] OUT=<fixtures/…_op.json> node <generator>`
 3. `cd tools/guest-exec && cargo build --release` (needs `protoc`), then
    `OP_FILE=<…_op.json> PV_OUT=<…_pv.hex> ./target/release/guest-exec`.

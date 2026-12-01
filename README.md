@@ -18,12 +18,12 @@ to check, known limits and how to run the tests. [`contracts/README.md`](contrac
 | `contracts/fixtures/` | Exact outputs of Tacit's pinned proof program used by the tests |
 | `contracts/build/` | ABIs, bytecode and Etherscan standard-JSON inputs |
 | `contracts/tools/` | Fixture generators and execute-only runners for Tacit's proof program |
-| `contracts/lib/` | Submodules: Tacit @ `71237ff`, Solady, forge-std |
+| `contracts/lib/` | Dependencies, copied in: the Tacit files the build reads (@ `71237ff`), Solady, forge-std ([`lib/README.md`](contracts/lib/README.md)) |
 
 ## Build and test
 
 ```bash
-git clone --recurse-submodules https://github.com/mylesdaughtry/archive-contracts
+git clone https://github.com/mylesdaughtry/archive-contracts
 cd archive-contracts/contracts
 forge test   # the first run downloads solc 0.8.36
 ```
