@@ -5,10 +5,41 @@ own small contract that Tacit's `ConfidentialPool` treats as a **CDP controller*
 CDP position whose collateral is TAC/cETH LP shares (the "backing") and whose debt is one unit of the piece's own
 private asset (the NFT, held as a private note). The controller can only accept or reject what the pool asks; it never
 holds funds. A paid sale (tickets, a block-hash random draw, waves) decides who may mint which piece, and every mint
-also mints a plain ERC-20 reward to the minter.
+also mints an ERC-20 reward (ARCHV) to the minter. ARCHV has a time-based trading tax on its own Uniswap V2 pool.
 
-The code under review is a commit of [github.com/mylesdaughtry/archive-contracts](https://github.com/mylesdaughtry/archive-contracts)
-(a folder copy carries `AUDIT-SHA256.txt` instead: the SHA-256 of every in-scope file). Tacit is at commit `71237ff`.
+The code under review is the latest commit on `main` of
+[github.com/mylesdaughtry/archive-contracts](https://github.com/mylesdaughtry/archive-contracts) (a folder copy carries
+`AUDIT-SHA256.txt` instead: the SHA-256 of every in-scope file). Tacit is at commit `71237ff`. Dependencies are copied
+into `contracts/lib/` (no submodules), so a plain `git clone` builds and tests.
+
+## This round: what changed since the last review
+
+The last review was of commit `438f7db`. Since then (386 lines added, 43 removed in `src/` and `script/`):
+
+1. **`ArchiveToken.sol`: new trading tax (≈ 300 new lines, never reviewed). The main focus.** The token creates its
+   Uniswap V2 ARCHV/WETH pair at deploy; nothing trades before the owner's `launch()`; then only trades with that pair
+   are taxed on a schedule (sells 90% → −10 points/minute → 10% at minute 8; buys 20% → 10% after a minute; both 10%
+   until 24 h, then 4%). Each tax: 56.25% burned, 43.75% kept and sold for ETH in batches (`_swapBack`), that ETH split
+   6 : 1 between ARCHV holders (pro-rata dividends, `claim`) and the team. Please check especially:
+   - the tax math and schedule boundaries, and that no rate or rounding can make a trade revert or over-tax;
+   - `_swapBack` (re-entry through the router and pair, the `_swapping` flag, the try/catch, the allowance reset) and
+     whether a trader can grief, block or profit from it;
+   - the dividend accounting in `_afterTokenTransfer` / `claimable` across mints, burns, taxed and untaxed transfers,
+     the pool and the token being excluded, and `undistributed`; that ETH paid out can never exceed ETH received;
+   - the pre-launch guard and the owner's powers (`launch`, `setTaxExempt`, `renounceOwnership`);
+   - Uniswap V2 behaviour with a fee-on-transfer token (buys, sells, adding and removing liquidity, `skim`/`sync`).
+2. **`ArchiveSale.sol`: the fixes for the last review's findings.** The draw now reads the deciding block hash from
+   EIP-2935's history contract for 8191 blocks, then uses a fixed fallback (no re-roll); a failed history read reverts;
+   `setWaveCap` draws pending tickets; `buy` needs `msg.sender == tx.origin`; `transferTicket` only to wallets (incl.
+   EIP-7702). Please confirm the re-roll is closed and nothing new opened.
+3. **`ArchiveEdition.sol`: refuses `0 < redeemWindow <= minHold`** (the backing-lock finding).
+4. **`DeployArchive.s.sol` / `verify-archive.sh`:** the token's new constructor arguments (team, router), the
+   window/hold preflight, the token cap default.
+
+Already decided and accepted (please don't re-report, but do say if one is worse than described): ARCHV trades
+untaxed anywhere other than its own V2 pair, including on Tacit (by decision) and on Uniswap v3/v4; removing V2
+liquidity is taxed as a buy unless exempt; the swap-back sells with no minimum output in small batches; the owner can
+exempt addresses. See "Known limits" below.
 
 ## Scope
 
