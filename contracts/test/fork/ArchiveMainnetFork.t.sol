@@ -9,6 +9,33 @@ import {ArchiveEdition} from "../../src/ArchiveEdition.sol";
 import {ArchiveFactory} from "../../src/ArchiveFactory.sol";
 import {ArchiveRenderer} from "../../src/ArchiveRenderer.sol";
 import {ArchiveSale} from "../../src/ArchiveSale.sol";
+import {ArchiveToken} from "../../src/ArchiveToken.sol";
+
+interface IUniswapV2Router02Fork {
+    function WETH() external view returns (address);
+    function getAmountsOut(uint256 amountIn, address[] calldata path) external view returns (uint256[] memory);
+    function addLiquidityETH(
+        address token,
+        uint256 amountTokenDesired,
+        uint256 amountTokenMin,
+        uint256 amountETHMin,
+        address to,
+        uint256 deadline
+    ) external payable returns (uint256, uint256, uint256);
+    function swapExactETHForTokensSupportingFeeOnTransferTokens(
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external payable;
+    function swapExactTokensForETHSupportingFeeOnTransferTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external;
+}
 import {ShieldedEdition} from "../../src/ShieldedEdition.sol";
 import {Base64} from "solady/utils/Base64.sol";
 import {LibString} from "solady/utils/LibString.sol";
@@ -485,6 +512,79 @@ contract ArchiveMainnetForkTest is Test {
         }
         (bool tooOld,) = history.staticcall(abi.encode(block.number - 8192));
         assertFalse(tooOld, "outside the window: refused");
+    }
+
+    /// ARCHV's trading tax on the real Uniswap V2 (router, factory, WETH): the pool is made with the token, only the owner
+    /// can add liquidity before launch, then the launch schedule applies, the kept tax is sold for ETH, holders claim it.
+    function test_fork_token_tax_on_uniswap_v2() public onlyFork {
+        IUniswapV2Router02Fork router = IUniswapV2Router02Fork(0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D);
+        address artist = makeAddr("token artist");
+        address team = makeAddr("token team");
+        address buyer = makeAddr("token buyer");
+        // This test contract plays the sale, so it can mint rewards directly.
+        ArchiveToken token = new ArchiveToken(
+            "Archive", "ARCHV", address(this), artist, team, address(router), 10_000 ether, 9_250_000_000, 2_500
+        );
+        address pair = token.PAIR();
+        assertGt(pair.code.length, 0, "a real Uniswap V2 pair, made with the token");
+        token.reward(artist, 9_250_000_000, 9_250_000); // 10M, plus the 2.5M reserve: 12.5M to the artist
+        address[] memory buyPath = new address[](2);
+        (buyPath[0], buyPath[1]) = (router.WETH(), address(token));
+        address[] memory sellPath = new address[](2);
+        (sellPath[0], sellPath[1]) = (address(token), router.WETH());
+
+        vm.deal(artist, 20 ether);
+        vm.startPrank(artist);
+        token.approve(address(router), type(uint256).max);
+        router.addLiquidityETH{value: 10 ether}(address(token), 10_000_000 ether, 0, 0, artist, block.timestamp);
+        vm.stopPrank();
+
+        vm.deal(buyer, 10 ether);
+        vm.prank(buyer);
+        vm.expectRevert(); // nothing trades before launch
+        router.swapExactETHForTokensSupportingFeeOnTransferTokens{value: 1 ether}(0, buyPath, buyer, block.timestamp);
+
+        vm.prank(artist);
+        token.launch();
+        uint256 quoted = router.getAmountsOut(1 ether, buyPath)[1];
+        vm.prank(buyer);
+        router.swapExactETHForTokensSupportingFeeOnTransferTokens{value: 1 ether}(0, buyPath, buyer, block.timestamp);
+        assertEq(token.balanceOf(buyer), quoted - quoted * 2_000 / 10_000, "20% buy tax in the first minute");
+
+        vm.warp(vm.getBlockTimestamp() + 2 minutes);
+        uint256 sell = token.balanceOf(buyer) / 2;
+        uint256 kept = token.balanceOf(address(token));
+        uint256 threshold = token.totalSupply() / 10_000;
+        uint256 swapped = kept < threshold * 20 ? kept : threshold * 20;
+        uint256 pairBefore = token.balanceOf(pair);
+        uint256 buyerEth = buyer.balance;
+        vm.startPrank(buyer);
+        token.approve(address(router), sell);
+        router.swapExactTokensForETHSupportingFeeOnTransferTokens(sell, 0, sellPath, buyer, block.timestamp);
+        vm.stopPrank();
+        assertEq(token.balanceOf(pair) - pairBefore, sell - sell * 7_000 / 10_000 + swapped, "70% sell tax two minutes in");
+        assertGt(buyer.balance, buyerEth);
+
+        uint256 teamEth = token.teamOwed();
+        uint256 holdersEth = token.totalDistributed();
+        assertGt(holdersEth, 0, "the kept tax was sold for ETH");
+        assertApproxEqAbs(teamEth * 4_375, (teamEth + holdersEth) * 625, 4_375, "team 0.25 : holders 1.5");
+        assertEq(token.claimable(pair), 0);
+        uint256 owed = token.claimable(buyer);
+        assertGt(owed, 0);
+        uint256 before = buyer.balance;
+        vm.prank(buyer);
+        token.claim();
+        assertEq(buyer.balance - before, owed);
+        token.payTeam();
+        assertEq(team.balance, teamEth);
+
+        vm.warp(vm.getBlockTimestamp() + 1 days);
+        uint256 bal = token.balanceOf(buyer);
+        quoted = router.getAmountsOut(0.1 ether, buyPath)[1];
+        vm.prank(buyer);
+        router.swapExactETHForTokensSupportingFeeOnTransferTokens{value: 0.1 ether}(0, buyPath, buyer, block.timestamp);
+        assertEq(token.balanceOf(buyer) - bal, quoted - quoted * 400 / 10_000, "4% from a day on");
     }
 
     /// Deploys the whole 512-piece series in chunks at the fork block and prices it at that block's base fee.

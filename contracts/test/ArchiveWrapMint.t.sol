@@ -53,7 +53,7 @@ contract ArchiveWrapMintTest is LiquidityHarness {
         assertEq(pv.fees.length, 0);
 
         // 1. Buy and draw. The series has a token: the mint below also mints the collector's share of it.
-        ArchiveToken token = new ArchiveToken("Archive", "ARCHV", address(sale), address(this), 10_000 ether, SHARES_PER_ARCHIVE * 26, 2_500);
+        ArchiveToken token = new ArchiveToken("Archive", "ARCHV", address(sale), address(this), address(this), address(0), 10_000 ether, SHARES_PER_ARCHIVE * 26, 2_500);
         sale.setToken(address(token));
         sale.setPrice(0.1 ether);
         sale.setOpen(true);

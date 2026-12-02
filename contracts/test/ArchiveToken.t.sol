@@ -7,8 +7,9 @@ import {ArchiveEdition} from "../src/ArchiveEdition.sol";
 import {ArchiveSale} from "../src/ArchiveSale.sol";
 import {ArchiveToken} from "../src/ArchiveToken.sol";
 
-/// The series token: every backed piece mints its collector a plain ERC-20 in the same settle, scaled by the
-/// backing up to a cap, plus a liquidity reserve for the artist. Real ConfidentialPool, as in ArchiveSale.t.sol.
+/// The series token's minting: every backed piece mints its collector ARCHV in the same settle, scaled by the backing up
+/// to a cap, plus a liquidity reserve for the artist. Real ConfidentialPool, as in ArchiveSale.t.sol. (No router here,
+/// so no pool and no tax: the trading tax is tested in ArchiveTokenTax.t.sol and on a mainnet fork.)
 contract ArchiveTokenTest is LiquidityHarness {
     uint32 constant SIZE = 8;
     uint256 constant PER_MIN = 10_000 ether; // tokens for a piece at its minimum backing
@@ -26,7 +27,7 @@ contract ArchiveTokenTest is LiquidityHarness {
         uint32[] memory seeds = new uint32[](SIZE);
         for (uint32 i; i < SIZE; ++i) seeds[i] = i + 1;
         factory.createSeries(_config(1, poolId, 0, address(sale)), seeds, NAME, DESCRIPTION);
-        token = new ArchiveToken("Archive", "ARCHV", address(sale), address(this), PER_MIN, CAP, RESERVE_BPS);
+        token = new ArchiveToken("Archive", "ARCHV", address(sale), address(this), address(this), address(0), PER_MIN, CAP, RESERVE_BPS);
         sale.setToken(address(token));
         sale.setPrice(0.01 ether);
         sale.setOpen(true);
@@ -100,7 +101,7 @@ contract ArchiveTokenTest is LiquidityHarness {
 
     function test_the_token_is_linked_once_by_the_artist_before_any_mint() public {
         ArchiveSale fresh = new ArchiveSale(address(factory), address(this), SIZE);
-        ArchiveToken own = new ArchiveToken("Archive", "ARCHV", address(fresh), address(this), PER_MIN, CAP, RESERVE_BPS);
+        ArchiveToken own = new ArchiveToken("Archive", "ARCHV", address(fresh), address(this), address(this), address(0), PER_MIN, CAP, RESERVE_BPS);
         vm.prank(buyer);
         vm.expectRevert(ArchiveSale.NotArtist.selector);
         fresh.setToken(address(own));
@@ -125,7 +126,7 @@ contract ArchiveTokenTest is LiquidityHarness {
         vm.expectRevert(ArchiveSale.BadToken.selector);
         fresh.setToken(address(factory)); // a contract with no SALE()
         assertEq(fresh.token(), address(0), "still unlinked, so the right token can still be linked");
-        ArchiveToken own = new ArchiveToken("Archive", "ARCHV", address(fresh), address(this), PER_MIN, CAP, RESERVE_BPS);
+        ArchiveToken own = new ArchiveToken("Archive", "ARCHV", address(fresh), address(this), address(this), address(0), PER_MIN, CAP, RESERVE_BPS);
         fresh.setToken(address(own));
         assertEq(fresh.token(), address(own));
     }
@@ -139,7 +140,7 @@ contract ArchiveTokenTest is LiquidityHarness {
         assertEq(plain.token(), address(0));
     }
 
-    function test_its_a_plain_erc20() public {
+    function test_its_a_standard_erc20_and_wallet_transfers_are_untaxed() public {
         ArchiveEdition piece = _buyAndDraw(buyer);
         _mintAs(piece, buyer, SHARES_PER_ARCHIVE);
         assertEq(token.name(), "Archive");
@@ -148,14 +149,17 @@ contract ArchiveTokenTest is LiquidityHarness {
         vm.prank(buyer);
         token.transfer(whale, 1 ether);
         assertEq(token.balanceOf(whale), 1 ether);
+        assertEq(token.balanceOf(buyer), PER_MIN - 1 ether);
     }
 
     function test_bad_configs_are_refused() public {
         vm.expectRevert(ArchiveToken.BadConfig.selector);
-        new ArchiveToken("A", "A", address(0), address(this), PER_MIN, CAP, RESERVE_BPS);
+        new ArchiveToken("A", "A", address(0), address(this), address(this), address(0), PER_MIN, CAP, RESERVE_BPS);
         vm.expectRevert(ArchiveToken.BadConfig.selector);
-        new ArchiveToken("A", "A", address(sale), address(this), PER_MIN, CAP, 10_001);
+        new ArchiveToken("A", "A", address(sale), address(this), address(this), address(0), PER_MIN, CAP, 10_001);
         vm.expectRevert(ArchiveToken.BadConfig.selector);
-        new ArchiveToken("A", "A", address(sale), address(this), 0, CAP, RESERVE_BPS);
+        new ArchiveToken("A", "A", address(sale), address(this), address(this), address(0), 0, CAP, RESERVE_BPS);
+        vm.expectRevert(ArchiveToken.BadConfig.selector);
+        new ArchiveToken("A", "A", address(sale), address(this), address(0), address(0), PER_MIN, CAP, RESERVE_BPS); // no team
     }
 }

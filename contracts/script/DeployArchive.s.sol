@@ -22,7 +22,9 @@ interface IPoolReader {
 ///         transaction. Every piece is gated by the sale. The sale starts closed: set PRICE (wei) here or later with
 ///         setPrice, then open it with `cast send <sale> "setOpen(bool)" true` from the artist's wallet.
 ///         With USE_TOKEN (default on), it also deploys the series' ArchiveToken and links it to the sale before any
-///         piece can be minted: every mint then mints the collector's tokens (TOKEN_* settings below).
+///         piece can be minted: every mint then mints the collector's tokens (TOKEN_* settings below). The token makes
+///         its Uniswap V2 ARCHV/WETH pool when it's deployed (TOKEN_ROUTER, mainnet's V2 router by default); trading
+///         opens only when the artist calls `launch()` on it, after adding the first liquidity.
 ///
 ///         - The renderer and factory go to CREATE2 addresses (salt SALT), so every piece's address and private asset id
 ///           are known before anything is sent.
@@ -46,6 +48,8 @@ contract DeployArchive is Script {
     // Live mainnet (Tacit @ 71237ff, contracts/deployments/1.json).
     address internal constant MAINNET_POOL = 0x000000000Ed1eabD231Be41d93b719056F7febFC;
     bytes32 internal constant MAINNET_TAC_CETH_30 = 0x248497bf6f943cd2b39a04bf5841056c58dfd7ef196188cb4f0ac1fd11dc7c00;
+    /// @dev Uniswap V2's Router02 on mainnet (its factory makes the token's ARCHV/WETH pair).
+    address internal constant MAINNET_V2_ROUTER = 0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D;
 
     /// EIP-7825: no transaction may carry more than 2^24 gas.
     uint256 internal constant TX_GAS_CAP = 16_777_216;
@@ -78,6 +82,8 @@ contract DeployArchive is Script {
         uint256 tokenPerMinimum;
         uint256 tokenMaxShares;
         uint256 tokenReserveBps;
+        address tokenTeam;
+        address tokenRouter;
         uint32 seriesSize;
     }
 
@@ -144,6 +150,8 @@ contract DeployArchive is Script {
         s.tokenPerMinimum = vm.envOr("TOKEN_PER_MINIMUM", uint256(10_000 ether));
         s.tokenMaxShares = vm.envOr("TOKEN_MAX_SHARES", s.sharesPerPiece * 1000); // 1,000 × the minimum (≈ 5 ETH)
         s.tokenReserveBps = vm.envOr("TOKEN_RESERVE_BPS", uint256(2_500));
+        s.tokenTeam = vm.envOr("TOKEN_TEAM", address(0)); // 0 = the artist
+        s.tokenRouter = vm.envOr("TOKEN_ROUTER", mainnet ? MAINNET_V2_ROUTER : address(0)); // 0 = no pool, no tax
     }
 
     function _preflight(Settings memory s) internal view {
@@ -164,6 +172,7 @@ contract DeployArchive is Script {
         if (s.useToken) {
             require(s.tokenMaxShares >= s.sharesPerPiece, "TOKEN_MAX_SHARES is below SHARES_PER_PIECE");
             require(s.tokenReserveBps <= 10_000 && s.tokenPerMinimum != 0, "check TOKEN_RESERVE_BPS / TOKEN_PER_MINIMUM");
+            require(s.tokenRouter == address(0) || s.tokenRouter.code.length != 0, "TOKEN_ROUTER has no code on this chain");
         }
     }
 
@@ -249,22 +258,27 @@ contract DeployArchive is Script {
     /// reused, so a resumed run never makes a second one.
     function _token(Settings memory s, Result memory r) internal returns (ArchiveToken t) {
         address linked = r.sale.token();
-        if (linked != address(0)) return ArchiveToken(linked);
+        if (linked != address(0)) return ArchiveToken(payable(linked));
+        address team = s.tokenTeam == address(0) ? r.artist : s.tokenTeam;
         bytes memory init = abi.encodePacked(
             type(ArchiveToken).creationCode,
-            abi.encode(s.tokenName, s.tokenSymbol, address(r.sale), r.artist, s.tokenPerMinimum, s.tokenMaxShares, s.tokenReserveBps)
+            abi.encode(
+                s.tokenName, s.tokenSymbol, address(r.sale), r.artist, team, s.tokenRouter, s.tokenPerMinimum,
+                s.tokenMaxShares, s.tokenReserveBps
+            )
         );
         address at = vm.computeCreate2Address(s.salt, keccak256(init));
         if (at.code.length == 0) {
             uint256 g = gasleft();
             ArchiveToken made = new ArchiveToken{salt: s.salt}(
-                s.tokenName, s.tokenSymbol, address(r.sale), r.artist, s.tokenPerMinimum, s.tokenMaxShares, s.tokenReserveBps
+                s.tokenName, s.tokenSymbol, address(r.sale), r.artist, team, s.tokenRouter, s.tokenPerMinimum,
+                s.tokenMaxShares, s.tokenReserveBps
             );
             require(address(made) == at, "token address mismatch");
             r.gas += g - gasleft();
             r.transactions++;
         }
-        t = ArchiveToken(at);
+        t = ArchiveToken(payable(at));
         require(r.sale.mintedCount() == 0, "the sale already has mints: a token can only be linked before the first");
         uint256 g2 = gasleft();
         r.sale.setToken(at);
@@ -347,6 +361,8 @@ contract DeployArchive is Script {
             console2.log(string.concat("  ", r.token.name(), " (", r.token.symbol(), "): per piece at the minimum, and backing counted up to (shares):"));
             console2.log("  ", r.token.PER_MINIMUM(), r.token.MAX_SHARES());
             console2.log("  liquidity reserve to the artist (bps of each reward):", r.token.RESERVE_BPS());
+            console2.log("  Uniswap V2 pool (ARCHV/WETH), team:", r.token.PAIR(), r.token.TEAM());
+            console2.log(r.token.launchedAt() == 0 ? "  trading not launched (artist: add liquidity, then launch())" : "  trading launched");
         }
         console2.log("pieces created / already there:", r.created, r.skipped);
         console2.log("transactions:", r.transactions);
@@ -382,6 +398,7 @@ contract DeployArchive is Script {
             '",\n  "factory": "', vm.toString(address(r.factory)),
             '",\n  "sale": "', vm.toString(address(r.sale)),
             '",\n  "token": "', vm.toString(address(r.token)),
+            '",\n  "tokenPair": "', vm.toString(address(r.token) == address(0) ? address(0) : r.token.PAIR()),
             '",\n  "config": {"maxSupply": 1, "sharesPerUnit": ', vm.toString(s.sharesPerPiece),
             ', "redeemWindow": ', vm.toString(uint256(s.redeemWindow)),
             ', "minter": "', vm.toString(s.minter),

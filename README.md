@@ -1,6 +1,6 @@
 # Archive contracts
 
-Archive is a series of 512 generative 1-of-1 NFTs that live inside [Tacit](https://github.com/z0r0z/tacit)'s private
+Archive is a series of 512 generative 1-of-1 NFTs, each held privately inside [Tacit](https://github.com/z0r0z/tacit)'s
 pool on Ethereum. Each piece is its own small contract that Tacit's `ConfidentialPool` treats as a CDP controller:
 minting a piece opens a position backed by TAC/cETH liquidity, and the piece is held as a private note. A paid sale
 (tickets, a block-hash draw, waves) decides who may mint which piece.

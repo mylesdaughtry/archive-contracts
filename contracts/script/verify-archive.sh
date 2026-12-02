@@ -36,11 +36,13 @@ if [ "$token" != "0x0000000000000000000000000000000000000000" ]; then
   name=$(cast call --rpc-url "$RPC" "$token" 'name()(string)' | sed 's/^"//; s/"$//')
   symbol=$(cast call --rpc-url "$RPC" "$token" 'symbol()(string)' | sed 's/^"//; s/"$//')
   reserve=$(cast call --rpc-url "$RPC" "$token" 'RESERVE()(address)')
+  team=$(cast call --rpc-url "$RPC" "$token" 'TEAM()(address)')
+  router=$(cast call --rpc-url "$RPC" "$token" 'ROUTER()(address)')
   per=$(cast call --rpc-url "$RPC" "$token" 'PER_MINIMUM()(uint256)' | awk '{print $1}')
   max=$(cast call --rpc-url "$RPC" "$token" 'MAX_SHARES()(uint256)' | awk '{print $1}')
   bps=$(cast call --rpc-url "$RPC" "$token" 'RESERVE_BPS()(uint256)' | awk '{print $1}')
   verify "$token" src/ArchiveToken.sol:ArchiveToken \
-    "$(cast abi-encode 'f(string,string,address,address,uint256,uint256,uint256)' "$name" "$symbol" "$sale" "$reserve" "$per" "$max" "$bps")"
+    "$(cast abi-encode 'f(string,string,address,address,address,address,uint256,uint256,uint256)' "$name" "$symbol" "$sale" "$reserve" "$team" "$router" "$per" "$max" "$bps")"
 fi
 
 echo "== pieces"

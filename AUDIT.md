@@ -1,6 +1,6 @@
 # Archive: audit brief
 
-Archive is a series of 512 NFTs (1-of-1s) that live inside Tacit's private pool on Ethereum mainnet. Each piece is its
+Archive is a series of 512 NFTs (1-of-1s), each held privately inside Tacit's pool on Ethereum mainnet. Each piece is its
 own small contract that Tacit's `ConfidentialPool` treats as a **CDP controller**: minting a piece is opening a Tacit
 CDP position whose collateral is TAC/cETH LP shares (the "backing") and whose debt is one unit of the piece's own
 private asset (the NFT, held as a private note). The controller can only accept or reject what the pool asks; it never
@@ -17,9 +17,9 @@ The code under review is a commit of [github.com/mylesdaughtry/archive-contracts
 | `contracts/src/ShieldedEdition.sol` | 139 | **high** | Base CDP controller: supply cap, collateral check, mint/close/liquidate/top-up hooks (`onlyPool`), redeem window, `tx.origin` minter gate. |
 | `contracts/src/ArchiveEdition.sol` | 212 | **high** | One piece: LP-share collateral, fee-index snapshot at mint, growth/files/backing views, `MIN_HOLD` before redeem, the sale hooks in `_afterMint`, live `tokenURI()`. |
 | `contracts/src/ArchiveSale.sol` | 228 | **high** | Tickets at a price (wallets only), the draw (lazy Fisher–Yates on the next block's hash, read from EIP-2935's history for 8191 blocks, then a fixed fallback), waves (`waveCap`), `mayMint` / `onPieceMinted` for pieces, artist controls, `withdraw`. |
-| `contracts/src/ArchiveToken.sol` | 52 | **high** | Solady ERC-20 minted only via the sale, once per piece, scaled by backing up to `MAX_SHARES`, plus a reserve share to the artist. |
+| `contracts/src/ArchiveToken.sol` | 252 | **high** | Solady ERC-20 minted only via the sale, once per piece, scaled by backing up to `MAX_SHARES`, plus a reserve share to the artist. **New (Dec 1, after both reviews): its Uniswap V2 pair, `launch()`, the time-based trading tax, the burn, the ETH swap-back and the pro-rata ETH dividends (`claim`).** Not yet reviewed by anyone else. |
 | `contracts/src/ArchiveFactory.sol` | 56 | medium | CREATE2 deploys of pieces (salt = artist ‖ seed), `archiveOf(artist, seed)`. |
-| `contracts/script/DeployArchive.s.sol` | 348 | medium | Deploys renderer, factory, sale, token (CREATE2), links the token, deploys 512 pieces 4 per transaction; resumable; refuses mismatched settings. |
+| `contracts/script/DeployArchive.s.sol` | 362 | medium | Deploys renderer, factory, sale, token (CREATE2), links the token, deploys 512 pieces 4 per transaction; resumable; refuses mismatched settings. |
 | `contracts/src/ArchiveRenderer.sol` | 496 | low | View-only on-chain SVG renderer (assembly). Can't move value; worth checking it can't revert or run out of gas for any seed 1–512 / file count. |
 | `mint/app.js`, `mint/tacit-lite.js`, `mint/chain.js`, `mint/config.js` | ~830 (JS) | optional | Not in the public repository (shared on request). The mint page: wallet connection, Tacit sign-in (the signature *is* the user's Tacit key), proof requests, the zap transaction, and the redeem (proof data rebuilt from the mint's block). |
 
@@ -60,6 +60,11 @@ Solady; forge-std. `ShieldedEditionFactory.sol` and the `art/` folder aren't use
 8. Sale ETH only ever goes to `payout`.
 9. The deploy script never links a wrong token, never mixes settings across a resumed run, and every transaction fits
    EIP-7825's 2^24 gas cap after forge's padding.
+10. The token's tax: only trades with `PAIR` are taxed, at exactly `taxBps` for the time since launch; the split is
+    burn 56.25% / holders 37.5% / team 6.25% of each tax; nothing trades before launch except the owner's (or an exempt
+    address's) liquidity moves; the swap-back can't be used to block or redirect a trade; dividends are never more
+    than the ETH received, follow balances exactly across transfers, mints and burns, and exclude the pool and the
+    token; the owner can't change rates, split or pool, or exempt the pool.
 
 ## Known limits (accepted, documented)
 
@@ -74,7 +79,12 @@ Solady; forge-std. `ShieldedEditionFactory.sol` and the `art/` folder aren't use
 - **Relay dependence.** Mints need Tacit's relay to prove `wrapcdpmint` (it does today) within its daily budget; top-ups
   are refused by the relay for non-cBTC collateral, so pieces can't be backed later.
 - **Privacy.** Mints and redeems are public (a 1-of-1 is a "crowd of one"); ownership and transfers are private.
-- **The token** is speculative: nothing backs it; it trades only if a pool is opened for it.
+- **The token** is speculative: nothing backs it. Its tax applies only to the Uniswap V2 pair it creates: a pool
+  elsewhere (Uniswap v3/v4, before or after launch) would trade untaxed. Removing liquidity from the pair is taxed as a
+  buy unless the owner exempts the remover. The swap-back sells with no minimum output (sandwichable), which is why its
+  batches are small. Holder ETH that a contract can't claim stays in the token. The owner can exempt any address but
+  the pool. A Uniswap v4 hook taking the tax in ETH (as the artist's QuoPull does, after its audit flagged transfer
+  taxes on v4) was considered; the V2 transfer tax was kept (decided December 1) for its simplicity and V2 support.
 
 ## Already reviewed
 
@@ -106,9 +116,9 @@ couldn't clone) found no way to steal, lose or freeze backing, and confirmed wit
 
 ```
 cd contracts
-forge test                                                   # 86 pass (local)
+forge test                                                   # 98 pass (local)
 RENDERER_PARITY_ALL=true forge test --match-path test/ArchiveRenderer.t.sol   # renderer = JS art for all 512 seeds
-MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'          # 14 pass on a mainnet fork (block 26,529,800)
+MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'          # 15 pass on a mainnet fork (block 26,529,800)
 ```
 
 - Local tests deploy Tacit's real `ConfidentialPool` and public AMM source; the SP1 verifier is the only stand-in.
@@ -125,4 +135,6 @@ solc 0.8.36, via-IR, optimizer runs 1, `bytecode_hash = "none"`, no CBOR metadat
 ## Deploy settings (contracts/script/archive.env)
 
 Minimum backing 9.25M LP shares (≈ 0.005 ETH), one file per +1% earned, ticket $5 in ETH, first wave 128, hold 24 h,
-token 10,000 per piece at the minimum, counted up to 9.25B shares (≈ 5 ETH), 25% reserve to the artist.
+token 10,000 per piece at the minimum, counted up to 9.25B shares (≈ 5 ETH), 25% reserve to the artist. Token tax (in
+code): sells 90% → −10/min → 10%, buys 20% → 10% after a minute, 10% until 24 h, then 4%; split 1.5 / 2.25 / 0.25 of 4
+(holders ETH / burn / team ETH). `TOKEN_TEAM` defaults to the artist, `TOKEN_ROUTER` to mainnet's Uniswap V2 router.
