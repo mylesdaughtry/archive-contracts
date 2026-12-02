@@ -158,7 +158,7 @@ lib/tacit       github.com/z0r0z/tacit          @ 71237ffffe             the con
 solc 0.8.36 (forge downloads it on the first build).
 
 ```
-forge test                                                   # 117 pass; 16 full-parity tests skip
+forge test                                                   # 126 pass; 16 full-parity tests skip
 RENDERER_PARITY_ALL=true forge test --match-path test/ArchiveRenderer.t.sol                       # 21 pass, ~3 min
 MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*' -vv   # 17 pass
 ```
@@ -201,7 +201,8 @@ token to the sale, deploys the `ArchiveBoard` (`USE_BOARD`, on by default), then
   shares were worth about 0.0057 ETH + 8.35 TAC (≈ 0.01 ETH); the script prints what the value you pick is worth.
 - **The sale:** deployed with the series (`USE_SALE=true` by default) and set on every piece. `PRICE` (wei) sets the
   price; it starts closed, and the artist opens it with `cast send <sale> "setOpen(bool)" true`, which refuses until
-  the price is set and every piece exists (and the price can't go to 0 while open). On a rerun the sale
+  the price is set and every piece exists, asks this sale and shares N° 001's settings (and the price can't go to 0
+  while open). On a rerun the sale
   is read back from an existing piece, so new pieces can't point at a second sale.
 - **The series' values are decided** (November 30; updated December 1) and saved in `script/archive.env`. A collector
   pays about 0.008 ETH in all at the minimum: `SHARES_PER_PIECE=9250000` is the backing (≈ 0.005 ETH on December 1, the
@@ -211,7 +212,7 @@ token to the sale, deploys the `ArchiveBoard` (`USE_BOARD`, on by default), then
   so re-check it on deploy day or change it later with `setPrice`), and `BPS_PER_FILE=100` sets the pace (one
   file per +1%: an archive fills in about 1–3 years at recent volume). The backing is fixed in shares, so its ETH value
   moves with TAC: re-check the share count on deploy day. Load them with `set -a; source script/archive.env; set +a`
-  before the commands below. The share count doesn't change the batching: 512 pieces, 135 transactions, every batch fits.
+  before the commands below. The share count doesn't change the batching: 512 pieces, 136 transactions, every batch fits.
 - **Waves:** `WAVE_CAP` sets the first wave at deploy (`archive.env`: 128); raise it later with
   `cast send <sale> "setWaveCap(uint256)" 256 --account <keystore>`, then 384, then 512.
 - **The token** (`USE_TOKEN=true` by default, with the sale): `TOKEN_NAME`/`TOKEN_SYMBOL` ("Archive"/ARCHV in
@@ -231,9 +232,9 @@ token to the sale, deploys the `ArchiveBoard` (`USE_BOARD`, on by default), then
   and `GAS_ESTIMATE_MULTIPLIER=100` it allows 6.
 - **It resumes.** Pieces the broadcasting artist already has are skipped and an existing renderer/factory/sale/token
   is reused, so after a failed or partial run, run the same command again. A rerun refuses settings that differ from
-  the existing pieces' (minimum, pace, redeem window, pool, sale, name, description), and applies `PRICE`/`WAVE_CAP` only before the
+  every existing piece's (minimum, pace, redeem window, pool, sale, name, description), and applies `PRICE`/`WAVE_CAP` only before the
   sale starts, so it never undoes a price or wave changed by hand.
-- **Cost:** 135 transactions (renderer, factory, sale, price, wave, token, token link, 128 batches), ~1.17B gas: about
+- **Cost:** 136 transactions (renderer, factory, sale, price, wave, token, token link, board, 128 batches), ~1.17B gas: about
   0.07–0.12 ETH at December 1's 0.06–0.1 gwei base fees; forge asks for up to ~0.2–0.3 ETH up front for gas-price swings.
   The whole run is one simulation of ~1.1B gas, past Foundry's default 2^30 limit, so `foundry.toml` sets
   `gas_limit = 4000000000` (the simulation only: every transaction sent stays under 2^24).

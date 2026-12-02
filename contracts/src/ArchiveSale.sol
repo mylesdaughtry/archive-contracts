@@ -8,6 +8,12 @@ interface IArchiveFactoryView {
 interface IArchivePiece {
     function SEED() external view returns (uint32);
     function COLLATERAL_PER_UNIT() external view returns (uint256);
+    function SALE() external view returns (address);
+    function MINTER() external view returns (address);
+    function MAX_SUPPLY() external view returns (uint64);
+    function REDEEM_WINDOW() external view returns (uint64);
+    function MIN_HOLD() external view returns (uint64);
+    function LP_POOL_ID() external view returns (bytes32);
 }
 
 interface IArchiveTokenReward {
@@ -234,21 +240,37 @@ contract ArchiveSale {
         _drawReady(64);
     }
 
-    /// @notice Open or close the sale. It opens only with a price set and every piece deployed: a ticket must never draw a
-    ///         number that has no piece yet (nor can a missing seed be deployed later with other settings once a ticket
-    ///         could draw it).
+    /// @notice Open or close the sale. It opens only with a price set and every piece deployed, wired to this sale and
+    ///         made with the same settings as N° 001: a ticket must never draw a number that has no piece yet, that
+    ///         doesn't ask this sale, or that differs from the rest (and a missing seed can't be deployed later with other
+    ///         settings once a ticket could draw it). Checked once; pieces can't be replaced afterwards.
     function setOpen(bool o) external onlyArtist {
         if (o) {
             if (price == 0) revert NotReady();
             if (!complete) {
+                bytes32 first;
                 for (uint32 seed = 1; seed <= SIZE; ++seed) {
-                    if (FACTORY.archiveOf(ARTIST, seed) == address(0)) revert NotReady();
+                    address piece = FACTORY.archiveOf(ARTIST, seed);
+                    if (piece == address(0) || IArchivePiece(piece).SALE() != address(this)) revert NotReady();
+                    bytes32 settings = _settingsOf(IArchivePiece(piece));
+                    if (seed == 1) first = settings;
+                    else if (settings != first) revert NotReady();
                 }
                 complete = true;
             }
         }
         open = o;
         emit OpenSet(o);
+    }
+
+    /// @dev What a ticket holder pays for and gets: the minimum backing (and so the token amount), the backing's pool,
+    ///      the hold, the redeem window, who may mint, and one unit.
+    function _settingsOf(IArchivePiece p) internal view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                p.COLLATERAL_PER_UNIT(), p.LP_POOL_ID(), p.MIN_HOLD(), p.REDEEM_WINDOW(), p.MINTER(), p.MAX_SUPPLY()
+            )
+        );
     }
 
     function setPayout(address p) external onlyArtist {

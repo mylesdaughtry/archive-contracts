@@ -265,13 +265,14 @@ contract ArchiveToken is ERC20 {
     }
 
     /// @dev Sells the holders' and team's tokens for ETH, in batches of at most 0.2% of supply once 0.01% has built up,
-    ///      so no single sell moves the price much: at most once a block, and only on a sell of at least 0.01% of supply
-    ///      (so a 0-token "sell" can't force batches). A failed swap never blocks the trade that triggered it.
+    ///      so no single sell moves the price much: at most one batch a block, and only on a sell of at least 0.01% of
+    ///      supply (so a 0-token "sell" can't force batches). A failed swap never blocks the trade that triggered it, and
+    ///      doesn't use up the block's batch (a sell made inside the pair's own swap, where the pool is locked, can't
+    ///      keep the next sell in that block from running it). `_swapping` keeps the swap from re-entering.
     function _swapBack(uint256 sellAmount) internal {
         uint256 threshold = totalSupply() / 10_000;
         uint256 pending = balanceOf(address(this));
         if (threshold == 0 || sellAmount < threshold || pending < threshold || _lastSwapBlock == block.number) return;
-        _lastSwapBlock = block.number;
         uint256 amount = pending < threshold * 20 ? pending : threshold * 20;
         _swapping = true;
         _approve(address(this), ROUTER, amount);
@@ -281,6 +282,7 @@ contract ArchiveToken is ERC20 {
         uint256 before = address(this).balance;
         try IUniswapV2RouterLike(ROUTER)
             .swapExactTokensForETHSupportingFeeOnTransferTokens(amount, 0, path, address(this), block.timestamp) {
+            _lastSwapBlock = block.number;
             uint256 eth = address(this).balance - before;
             uint256 team = eth * TEAM_SHARE / (HOLDERS_SHARE + TEAM_SHARE);
             teamOwed += team;
@@ -352,8 +354,13 @@ contract ArchiveToken is ERC20 {
     }
 
     /// @dev Shares queued ETH out over today's balances. Called before any balance moves (and before a claim), so it
-    ///      goes to whoever held through the end of an earlier block.
+    ///      goes to whoever held through the end of an earlier block. While too few tokens can earn it, the wait restarts
+    ///      at this block, so ETH can't be shared out later in the same block over balances that arrived in it.
     function _shareOut() internal {
+        if (pendingEth != 0 && block.number > pendingBlock && eligibleSupply() < MIN_ELIGIBLE) {
+            pendingBlock = block.number;
+            return;
+        }
         if (!_due()) return;
         uint256 eth = pendingEth;
         uint256 supply = eligibleSupply();

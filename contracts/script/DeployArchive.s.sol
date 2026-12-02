@@ -9,6 +9,7 @@ import {ArchiveRenderer} from "../src/ArchiveRenderer.sol";
 import {ArchiveSale} from "../src/ArchiveSale.sol";
 import {ArchiveToken} from "../src/ArchiveToken.sol";
 import {ArchiveBoard} from "../src/ArchiveBoard.sol";
+import {LibString} from "solady/utils/LibString.sol";
 
 interface IPoolReader {
     function pools(bytes32 poolId)
@@ -316,6 +317,7 @@ contract DeployArchive is Script {
 
     /// On a resumed run, pieces that already exist must have been made with these same settings: otherwise the series
     /// would mix minimums (and token amounts), and the deployments file would record the wrong constructor arguments.
+    /// Every existing piece is checked, so one made another way (by hand, a test piece) stops the run too.
     function _sameSettings(Settings memory s, Result memory r) internal view {
         for (uint32 seed = 1; seed <= s.seriesSize; ++seed) {
             address a = r.factory.archiveOf(r.artist, seed);
@@ -329,7 +331,7 @@ contract DeployArchive is Script {
             require(e.LP_POOL_ID() == s.lpPoolId && e.POOL() == s.pool, "existing pieces use another pool");
             require(keccak256(bytes(e.name())) == keccak256(bytes(s.name)), "existing pieces use another NAME");
             require(keccak256(bytes(e.description())) == keccak256(bytes(s.description)), "existing pieces use another DESCRIPTION");
-            return; // one is enough: every piece of a run shares one config
+            require(e.MAX_SUPPLY() == 1, "an existing piece isn't a 1-of-1");
         }
     }
 
@@ -437,7 +439,7 @@ contract DeployArchive is Script {
             ', "redeemWindow": ', vm.toString(uint256(s.redeemWindow)),
             ', "minter": "', vm.toString(s.minter),
             '", "bpsPerFile": ', vm.toString(s.bpsPerFile),
-            ', "maxFiles": 100, "minHold": ', vm.toString(uint256(s.minHold)), '},\n  "name": "', s.name, '",\n  "description": "', s.description, '",\n  "pieces": [\n'
+            ', "maxFiles": 100, "minHold": ', vm.toString(uint256(s.minHold)), '},\n  "name": ', LibString.escapeJSON(s.name, true), ',\n  "description": ', LibString.escapeJSON(s.description, true), ',\n  "pieces": [\n'
         );
         vm.writeFile(path, out);
         // One line per piece, appended, so memory doesn't grow with the series.
