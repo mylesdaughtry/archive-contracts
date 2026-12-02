@@ -87,6 +87,18 @@ renounce after launch; rates, split and pool are fixed in code. There is no paus
 on Tacit (anyone can register it and open a pool there); those trades pay no ARCHV tax, by decision (December 1). The minter is the ticket holder, whom the sale already makes public, so the token adds
 no privacy leak; later owners of the piece get nothing from it.
 
+### The board (`ArchiveBoard`)
+
+Owners are private, so a buyer can't find who holds a piece to ask. `ArchiveBoard` is the series' public notice board:
+`post(number, kind, data)` records who posted what about which number, as a log, and nothing else. Kinds: `KEY` (a
+piece's redeem key, published so bids can be filled), `ASK` (a holder's offer at a price, the same payload as a private
+offer link), `REPLY` (a buyer's countersigned answer to an ask), `BID` (a buyer's funded, presigned standing bid, Tacit's
+OP_BID), `WITHDRAW` (takes down the sender's own earlier posts). It holds no ETH or tokens, has no storage and no owner,
+and checks only that the number is in the series (`SALE.SIZE()`), the kind is known and the payload is at most 4 KB. It
+can't move, block or delay anything: trades settle in Tacit's pool. The mint page treats every post as untrusted and
+checks it against the chain before showing it. Publishing a redeem key is safe because the key can't act alone: the
+piece refuses liquidation and top-ups, and a redeem must burn the piece's note.
+
 ## Files
 
 | | |
@@ -100,6 +112,8 @@ no privacy leak; later owners of the piece get nothing from it.
 | `src/ArchiveFactory.sol` | Deploys Archives one at a time or as a series; unique seeds per artist; one shared renderer. |
 | `src/ArchiveSale.sol` | The paid, random mint: tickets, the block-hash draw, and `mayMint` for each piece's gate. |
 | `src/ArchiveRenderer.sol` | On-chain port of `art/render-archive.mjs`: draws a piece's token image from (seed, files, earned). Deployed once for the whole series. |
+| `src/ArchiveBoard.sol` | The series' public notice board (listings, bids, replies, published redeem keys): a log only; holds nothing. |
+| `test/ArchiveBoard.t.sol` | 7 tests: a post's log, every kind, numbers outside the series and unknown kinds refused, the size limit, no value and no storage, a fuzz of all three. |
 | `test/ShieldedEditionPool.t.sol` | 20 tests against Tacit's real `ConfidentialPool` source. |
 | `test/ShieldedEditionGuest.t.sol` | 3 tests that settle the output of Tacit's real proof program. |
 | `test/ArchiveLiquidity.t.sol` | 11 tests on the real pool + Tacit's real public AMM (real liquidity, swaps and fees). |
@@ -169,7 +183,8 @@ those values and `OUT_DIR=<contracts/fixtures>`, then for each step
 
 `script/DeployArchive.s.sol` deploys one `ArchiveRenderer`, one `ArchiveFactory`, the `ArchiveSale` and the
 `ArchiveToken` at CREATE2 addresses (so every piece's address and private asset id are known in advance), links the
-token to the sale, then deploys pieces N° 001–512 with `createSeries`.
+token to the sale, deploys the `ArchiveBoard` (`USE_BOARD`, on by default), then deploys pieces N° 001–512 with
+`createSeries`.
 
 - **Two settings have no default** because they can never change once a piece exists: `SHARES_PER_PIECE` (the
   minimum LP shares behind each piece) and `BPS_PER_FILE` (fee growth per new file). On November 30, 20M TAC/cETH

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verifies the deployed Archive series on Etherscan: the renderer, factory, sale and token, then every piece.
+# Verifies the deployed Archive series on Etherscan: the renderer, factory, sale, token and board, then every piece.
 # (`forge script --verify` can't do the pieces: the factory creates them, not the script.)
 #
 #   cd contracts
@@ -17,6 +17,7 @@ F=${DEPLOYMENTS:-deployments/archive-1.json}
 
 field() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$F" "$1"; }
 pool=$(field pool); renderer=$(field renderer); factory=$(field factory); sale=$(field sale); token=$(field token); artist=$(field artist)
+board=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("board", "0x0000000000000000000000000000000000000000"))' "$F")
 chain=$(cast chain-id --rpc-url "$RPC")
 [ "$chain" = "$(field chainId)" ] || { echo "RPC is chain $chain, but $F is for chain $(field chainId)"; exit 1; }
 
@@ -43,6 +44,9 @@ if [ "$token" != "0x0000000000000000000000000000000000000000" ]; then
   bps=$(cast call --rpc-url "$RPC" "$token" 'RESERVE_BPS()(uint256)' | awk '{print $1}')
   verify "$token" src/ArchiveToken.sol:ArchiveToken \
     "$(cast abi-encode 'f(string,string,address,address,address,address,uint256,uint256,uint256)' "$name" "$symbol" "$sale" "$reserve" "$team" "$router" "$per" "$max" "$bps")"
+fi
+if [ "$board" != "0x0000000000000000000000000000000000000000" ]; then
+  verify "$board" src/ArchiveBoard.sol:ArchiveBoard "$(cast abi-encode 'f(address)' "$sale")"
 fi
 
 echo "== pieces"

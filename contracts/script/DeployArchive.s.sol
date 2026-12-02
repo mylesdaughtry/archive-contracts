@@ -8,6 +8,7 @@ import {ArchiveFactory} from "../src/ArchiveFactory.sol";
 import {ArchiveRenderer} from "../src/ArchiveRenderer.sol";
 import {ArchiveSale} from "../src/ArchiveSale.sol";
 import {ArchiveToken} from "../src/ArchiveToken.sol";
+import {ArchiveBoard} from "../src/ArchiveBoard.sol";
 
 interface IPoolReader {
     function pools(bytes32 poolId)
@@ -25,6 +26,8 @@ interface IPoolReader {
 ///         piece can be minted: every mint then mints the collector's tokens (TOKEN_* settings below). The token makes
 ///         its Uniswap V2 ARCHV/WETH pool when it's deployed (TOKEN_ROUTER, mainnet's V2 router by default); trading
 ///         opens only when the artist calls `launch()` on it, after adding the first liquidity.
+///         With USE_BOARD (default on), it also deploys the series' ArchiveBoard, the public notice board where holders
+///         list pieces and buyers bid (it holds nothing and can't affect the sale or the pieces).
 ///
 ///         - The renderer and factory go to CREATE2 addresses (salt SALT), so every piece's address and private asset id
 ///           are known before anything is sent.
@@ -77,6 +80,7 @@ contract DeployArchive is Script {
         bool setWave;
         uint256 waveCap;
         bool useToken;
+        bool useBoard;
         string tokenName;
         string tokenSymbol;
         uint256 tokenPerMinimum;
@@ -93,6 +97,7 @@ contract DeployArchive is Script {
         ArchiveFactory factory;
         ArchiveSale sale;
         ArchiveToken token;
+        ArchiveBoard board;
         uint256 created;
         uint256 skipped;
         uint256 transactions;
@@ -111,6 +116,7 @@ contract DeployArchive is Script {
         r.factory = _factory(s, r);
         if (s.useSale) r.sale = _sale(s, r);
         if (s.useToken) r.token = _token(s, r);
+        if (s.useBoard) r.board = _board(s, r);
         _pieces(s, r);
         vm.stopBroadcast();
 
@@ -145,6 +151,7 @@ contract DeployArchive is Script {
         s.setWave = vm.envExists("WAVE_CAP");
         s.waveCap = vm.envOr("WAVE_CAP", uint256(0));
         s.useToken = s.useSale && vm.envOr("USE_TOKEN", true);
+        s.useBoard = s.useSale && vm.envOr("USE_BOARD", true);
         s.tokenName = vm.envOr("TOKEN_NAME", string("Archive"));
         s.tokenSymbol = vm.envOr("TOKEN_SYMBOL", string("ARCHV"));
         s.tokenPerMinimum = vm.envOr("TOKEN_PER_MINIMUM", uint256(10_000 ether));
@@ -286,6 +293,22 @@ contract DeployArchive is Script {
         r.transactions++;
     }
 
+    /// The series' notice board (where holders list pieces and buyers bid), at a CREATE2 address; reused on a rerun. It
+    /// holds nothing and can't affect the sale or the pieces, so it can also be added later (USE_BOARD).
+    function _board(Settings memory s, Result memory r) internal returns (ArchiveBoard b) {
+        bytes memory init = abi.encodePacked(type(ArchiveBoard).creationCode, abi.encode(address(r.sale)));
+        address at = vm.computeCreate2Address(s.salt, keccak256(init));
+        if (at.code.length == 0) {
+            uint256 g = gasleft();
+            ArchiveBoard made = new ArchiveBoard{salt: s.salt}(address(r.sale));
+            require(address(made) == at, "board address mismatch");
+            r.gas += g - gasleft();
+            r.transactions++;
+        }
+        b = ArchiveBoard(at);
+        require(b.SALE() == address(r.sale), "the board at this address is for another sale");
+    }
+
     /// On a resumed run, pieces that already exist must have been made with these same settings: otherwise the series
     /// would mix minimums (and token amounts), and the deployments file would record the wrong constructor arguments.
     function _sameSettings(Settings memory s, Result memory r) internal view {
@@ -364,6 +387,7 @@ contract DeployArchive is Script {
             console2.log("  Uniswap V2 pool (ARCHV/WETH), team:", r.token.PAIR(), r.token.TEAM());
             console2.log(r.token.launchedAt() == 0 ? "  trading not launched (artist: add liquidity, then launch())" : "  trading launched");
         }
+        if (address(r.board) != address(0)) console2.log("board (listings and bids):", address(r.board));
         console2.log("pieces created / already there:", r.created, r.skipped);
         console2.log("transactions:", r.transactions);
         console2.log("gas (execution):", r.gas);
@@ -398,7 +422,11 @@ contract DeployArchive is Script {
             '",\n  "factory": "', vm.toString(address(r.factory)),
             '",\n  "sale": "', vm.toString(address(r.sale)),
             '",\n  "token": "', vm.toString(address(r.token)),
-            '",\n  "tokenPair": "', vm.toString(address(r.token) == address(0) ? address(0) : r.token.PAIR()),
+            '",\n  "tokenPair": "', vm.toString(address(r.token) == address(0) ? address(0) : r.token.PAIR())
+        );
+        out = string.concat(
+            out,
+            '",\n  "board": "', vm.toString(address(r.board)),
             '",\n  "config": {"maxSupply": 1, "sharesPerUnit": ', vm.toString(s.sharesPerPiece),
             ', "redeemWindow": ', vm.toString(uint256(s.redeemWindow)),
             ', "minter": "', vm.toString(s.minter),

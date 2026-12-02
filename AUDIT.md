@@ -5,7 +5,8 @@ own small contract that Tacit's `ConfidentialPool` treats as a **CDP controller*
 CDP position whose collateral is TAC/cETH LP shares (the "backing") and whose debt is one unit of the piece's own
 private asset (the NFT, held as a private note). The controller can only accept or reject what the pool asks; it never
 holds funds. A paid sale (tickets, a block-hash random draw, waves) decides who may mint which piece, and every mint
-also mints an ERC-20 reward (ARCHV) to the minter. ARCHV has a time-based trading tax on its own Uniswap V2 pool.
+also mints an ERC-20 reward (ARCHV) to the minter. ARCHV has a time-based trading tax on its own Uniswap V2 pool. A
+public notice board (`ArchiveBoard`) records listings and bids for resales; it holds nothing.
 
 The code under review is the latest commit on `main` of
 [github.com/mylesdaughtry/archive-contracts](https://github.com/mylesdaughtry/archive-contracts) (a folder copy carries
@@ -14,7 +15,7 @@ into `contracts/lib/` (no submodules), so a plain `git clone` builds and tests.
 
 ## This round: what changed since the last review
 
-The last review was of commit `438f7db`. Since then (386 lines added, 43 removed in `src/` and `script/`):
+The last review was of commit `438f7db`. Since then (472 lines added, 44 removed in `src/` and `script/`):
 
 1. **`ArchiveToken.sol`: new trading tax (≈ 300 new lines, never reviewed). The main focus.** The token creates its
    Uniswap V2 ARCHV/WETH pair at deploy; nothing trades before the owner's `launch()`; then only trades with that pair
@@ -34,7 +35,11 @@ The last review was of commit `438f7db`. Since then (386 lines added, 43 removed
    EIP-7702). Please confirm the re-roll is closed and nothing new opened.
 3. **`ArchiveEdition.sol`: refuses `0 < redeemWindow <= minHold`** (the backing-lock finding).
 4. **`DeployArchive.s.sol` / `verify-archive.sh`:** the token's new constructor arguments (team, router), the
-   window/hold preflight, the token cap default.
+   window/hold preflight, the token cap default, and the board (deployed at a CREATE2 address, `USE_BOARD`).
+5. **`ArchiveBoard.sol`: new (Dec 1), never reviewed, low risk.** The series' public notice board for resales:
+   `post(number, kind, data)` emits a log after checking the number is in the series, the kind and the size. Please
+   confirm it can't hold value, keep state or affect anything else. The page code that reads it and trades through it
+   (Tacit's OP_OTC and OP_BID) is in the optional row below.
 
 Already decided and accepted (please don't re-report, but do say if one is worse than described): ARCHV trades
 untaxed anywhere other than its own V2 pair, including on Tacit (by decision) and on Uniswap v3/v4; removing V2
@@ -52,7 +57,8 @@ exempt addresses. See "Known limits" below.
 | `contracts/src/ArchiveFactory.sol` | 56 | medium | CREATE2 deploys of pieces (salt = artist ‖ seed), `archiveOf(artist, seed)`. |
 | `contracts/script/DeployArchive.s.sol` | 362 | medium | Deploys renderer, factory, sale, token (CREATE2), links the token, deploys 512 pieces 4 per transaction; resumable; refuses mismatched settings. |
 | `contracts/src/ArchiveRenderer.sol` | 496 | low | View-only on-chain SVG renderer (assembly). Can't move value; worth checking it can't revert or run out of gas for any seed 1–512 / file count. |
-| `mint/app.js`, `mint/tacit-lite.js`, `mint/chain.js`, `mint/config.js` | ~830 (JS) | optional | Not in the public repository (shared on request). The mint page: wallet connection, Tacit sign-in (the signature *is* the user's Tacit key), proof requests, the zap transaction, and the redeem (proof data rebuilt from the mint's block). |
+| `contracts/src/ArchiveBoard.sol` | 26 | low | **New (Dec 1): the public notice board** (listings, bids, replies, published redeem keys). One function that emits a log after checking the number is in the series, the kind and the size. No value, no storage, no owner. Worth confirming it can't hold or block anything. |
+| `mint/app.js`, `mint/tacit-lite.js`, `mint/pool-records.js`, `mint/chain.js`, `mint/config.js` | ~2,100 (JS) | optional; **sale and board code recommended** | Not in the public repository (shared on request). The mint page: wallet connection, Tacit sign-in (the signature *is* the user's Tacit key), proof requests, the zap transaction, the redeem, and **(new, Dec 1) the private sale by link**: offer/countersign/settle over Tacit's OP_OTC, the buyer's payment (wrap), per-sale key derivation, the redeem-key handover and its encrypted storage/backup, witnesses rebuilt from chain logs and checked against the pool's root; and **the board**: reading and checking posts, listing, replies, standing bids (Tacit's OP_BID: presigned by the buyer, filled by the holder), publishing a piece's redeem key. Wallet-side code that moves value; worth a look for key handling and what each side checks before paying or filling. |
 
 **Out of scope (external, assumed correct):** Tacit's `ConfidentialPool`, SP1 proof program, relay and router;
 Solady; forge-std. `ShieldedEditionFactory.sol` and the `art/` folder aren't used by the series.
@@ -96,6 +102,9 @@ Solady; forge-std. `ShieldedEditionFactory.sol` and the `art/` folder aren't use
     address's) liquidity moves; the swap-back can't be used to block or redirect a trade; dividends are never more
     than the ETH received, follow balances exactly across transfers, mints and burns, and exclude the pool and the
     token; the owner can't change rates, split or pool, or exempt the pool.
+11. The board (`ArchiveBoard`) holds nothing and changes nothing but its log: it can't receive value, keep state, or
+    block, move or delay a trade, a mint or a redeem. A published redeem key gives nobody a way to take a piece's
+    backing (liquidation and top-ups revert; a redeem must burn the note).
 
 ## Known limits (accepted, documented)
 
@@ -110,6 +119,11 @@ Solady; forge-std. `ShieldedEditionFactory.sol` and the `art/` folder aren't use
 - **Relay dependence.** Mints need Tacit's relay to prove `wrapcdpmint` (it does today) within its daily budget; top-ups
   are refused by the relay for non-cBTC collateral, so pieces can't be backed later.
 - **Privacy.** Mints and redeems are public (a 1-of-1 is a "crowd of one"); ownership and transfers are private.
+  The board is public by design: a post shows the address that made it, and a board trade's settle shows who sent it,
+  so listing from the holding wallet links it to the piece. Private sales by link stay private.
+- **Board posts are unchecked on-chain.** Anyone can post anything about any number; the page verifies every post
+  against the chain (notes in the pool and unspent, keys that open the position, signatures, deadlines) and ignores the
+  rest. A `WITHDRAW` hides only posts by its own sender.
 - **The token** is speculative: nothing backs it. Its tax applies only to the Uniswap V2 pair it creates: a pool
   elsewhere (Uniswap v3/v4, before or after launch) would trade untaxed. Removing liquidity from the pair is taxed as a
   buy unless the owner exempts the remover. The swap-back sells with no minimum output (sandwichable), which is why its
