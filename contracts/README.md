@@ -52,7 +52,9 @@ Every piece points at one `ArchiveSale` and accepts a mint only from the wallet 
 Why `wrapcdpmint` and not a plain `cdpmint`: Tacit's relay refuses to prove a plain `cdpmint` whose collateral isn't
 cBTC (`worker-relay/src/lib/cdp-precheck.js`, built for its own cUSD engine); it doesn't gate `wrapcdpmint`. Tacit's
 pinned proof program accepts a `wrapcdpmint` with LP-share collateral for an Archive (`test/ArchiveWrapMint.t.sol`).
-Tickets can be handed on (`transferTicket`) before the piece is minted. The sale starts closed at price 0; the artist
+Tickets can be handed on before the piece is minted, in two steps: the holder offers (`transferTicket`) and the
+receiver accepts from its own wallet (`acceptTicket`, `msg.sender == tx.origin`), so a ticket never lands on an address
+that couldn't mint. The sale starts closed at price 0; the artist
 sets the price and opens it.
 
 **Waves.** `waveCap` (artist-only `setWaveCap`) is how many tickets may be sold so far; `buy` past it reverts
@@ -74,14 +76,19 @@ genuine piece of this series gets `NotPiece`) and, if the artist linked a token,
 Only the sale can mint, and the sale links a token once and only before the first mint (`setToken`, artist-only; it
 accepts only an `ArchiveToken` whose `SALE` is this sale, since a wrong link could never be undone).
 
-**Trading and the tax.** The token makes its Uniswap V2 ARCHV/WETH pair when it's deployed (`PAIR`). Nothing trades
+**Trading and the tax.** The token makes its Uniswap V2 ARCHV/WETH pair when it's deployed (`PAIR`; it adopts the pair if someone created it
+first). The owner adds the first liquidity with `seedLiquidity` (ARCHV and ETH into the pool, LP minted to the owner,
+in one call). Nothing trades
 until the owner (the artist) adds the first liquidity and calls `launch()`. Only trades with `PAIR` are taxed (out of
 it = buy, into it = sell); wallet transfers never are. From launch: sells 90%, 10 points less each minute, 10% from
 minute 8; buys 20%, then 10% from minute 1; both 10% until 24 hours, then 4% for good (`taxBps`). Every tax splits
 1.5 / 2.25 / 0.25 of 4: 56.25% burned at once; 37.5% (holders) and 6.25% (`TEAM`) kept as ARCHV and sold for ETH on
 later sells, in batches of at most 0.2% of supply once 0.01% has built up (`_swapBack`; a failed swap never blocks the
-sell). Holders' ETH is shared pro rata over every balance except the pool's and the contract's, earned from when tokens
-arrive, and taken with `claim()`; anyone can add ETH for holders with `distribute()`, and `payTeam()` sends the team's.
+sell). Holders' ETH is queued and shared pro rata over the balances held at the first token movement or claim in a later
+block, before that movement (so a flash loan or a sandwich earns nothing), over every balance except the pool's and the
+contract's, and only once at least 1 ARCHV can earn it; it's taken with `claim()`. Anyone can add ETH for holders with
+`distribute()`, and `payTeam()` sends the team's. The swap-back runs at most once a block and only on a sell of at
+least 0.01% of supply.
 The owner can only launch (once), exempt addresses from the tax (never the pool; e.g. a community liquidity pot), and
 renounce after launch; rates, split and pool are fixed in code. There is no pause. ARCHV can also be listed and traded
 on Tacit (anyone can register it and open a pool there); those trades pay no ARCHV tax, by decision (December 1). The minter is the ticket holder, whom the sale already makes public, so the token adds
@@ -108,7 +115,9 @@ piece refuses liquidation and top-ups, and a redeem must burn the piece's note.
 | `src/ArchiveEdition.sol` | Liquidity-backed 1-of-1: LP-share collateral, fee-index snapshot, `SEED`, growth / files / backing views, live `tokenURI()`. |
 | `src/ArchiveToken.sol` | The series token: ERC-20 minted through the sale at each mint, scaled by backing up to a cap, plus the artist's reserve; its Uniswap V2 pool, launch, trading tax and ETH for holders. |
 | `test/ArchiveToken.t.sol` | The token's minting: amounts, the cap, the reserve, once per piece, only the sale mints, linked once before any mint. |
-| `test/ArchiveTokenTax.t.sol` | 12 tests: the tax schedule minute by minute, nothing trades before launch, the split and burn, the kept tax sold for ETH (6 : 1 holders : team), pro-rata claims across transfers, a failed swap never blocks a sell, the owner's powers. |
+| `test/ArchiveTokenTax.t.sol` | 12 tests: the tax schedule minute by minute, nothing trades before launch, the split and burn, the kept tax sold for ETH (6 : 1 holders : team), pro-rata claims across transfers (shared out a block late), a failed swap never blocks a sell, the owner's powers. |
+| `test/ArchiveTokenAudit3.t.sol` | The third review's token fixes: a balance held within one block earns no ETH; one swap-back a block, never on a tiny sell; no transfers to address(0); stray router ETH refused; ETH waits while too few tokens can earn it. |
+| `test/audit3/` | The third review's three proofs, as its auditors wrote them (each failed on `8a7cf7d` and passes now). |
 | `src/ArchiveFactory.sol` | Deploys Archives one at a time or as a series; unique seeds per artist; one shared renderer. |
 | `src/ArchiveSale.sol` | The paid, random mint: tickets, the block-hash draw, and `mayMint` for each piece's gate. |
 | `src/ArchiveRenderer.sol` | On-chain port of `art/render-archive.mjs`: draws a piece's token image from (seed, files, earned). Deployed once for the whole series. |

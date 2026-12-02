@@ -15,36 +15,34 @@ into `contracts/lib/` (no submodules), so a plain `git clone` builds and tests.
 
 ## This round: what changed since the last review
 
-The last review was of commit `438f7db`. Since then (472 lines added, 44 removed in `src/` and `script/`):
+The last review (the third; IMD, December 1) was of commit `8a7cf7d`. Since then (200 lines added, 37 removed in `src/` and `script/`):
 
-1. **`ArchiveToken.sol`: new trading tax (≈ 300 new lines, never reviewed). The main focus.** The token creates its
-   Uniswap V2 ARCHV/WETH pair at deploy; nothing trades before the owner's `launch()`; then only trades with that pair
-   are taxed on a schedule (sells 90% → −10 points/minute → 10% at minute 8; buys 20% → 10% after a minute; both 10%
-   until 24 h, then 4%). Each tax: 56.25% burned, 43.75% kept and sold for ETH in batches (`_swapBack`), that ETH split
-   6 : 1 between ARCHV holders (pro-rata dividends, `claim`) and the team. Please check especially:
-   - the tax math and schedule boundaries, and that no rate or rounding can make a trade revert or over-tax;
-   - `_swapBack` (re-entry through the router and pair, the `_swapping` flag, the try/catch, the allowance reset) and
-     whether a trader can grief, block or profit from it;
-   - the dividend accounting in `_afterTokenTransfer` / `claimable` across mints, burns, taxed and untaxed transfers,
-     the pool and the token being excluded, and `undistributed`; that ETH paid out can never exceed ETH received;
-   - the pre-launch guard and the owner's powers (`launch`, `setTaxExempt`, `renounceOwnership`);
-   - Uniswap V2 behaviour with a fee-on-transfer token (buys, sells, adding and removing liquidity, `skim`/`sync`).
-2. **`ArchiveSale.sol`: the fixes for the last review's findings.** The draw now reads the deciding block hash from
-   EIP-2935's history contract for 8191 blocks, then uses a fixed fallback (no re-roll); a failed history read reverts;
-   `setWaveCap` draws pending tickets; `buy` needs `msg.sender == tx.origin`; `transferTicket` only to wallets (incl.
-   EIP-7702). Please confirm the re-roll is closed and nothing new opened.
-3. **`ArchiveEdition.sol`: refuses `0 < redeemWindow <= minHold`** (the backing-lock finding).
-4. **`DeployArchive.s.sol` / `verify-archive.sh`:** the token's new constructor arguments (team, router), the
-   window/hold preflight, the token cap default, and the board (deployed at a CREATE2 address, `USE_BOARD`).
-5. **`ArchiveBoard.sol`: new (Dec 1), never reviewed, low risk.** The series' public notice board for resales:
+1. **`ArchiveToken.sol`: the fixes for the third review's findings. The main focus.** Please confirm each is closed and
+   nothing new opened:
+   - **Holders' ETH is shared out a block late.** ETH for holders (the swap-back's share, or anyone's `distribute`) is
+     queued (`pendingEth`, `pendingBlock`). It's shared out over the balances held at the first token movement or claim
+     in a later block, before that movement changes any balance (`_shareOut`, at the top of `_move`, `reward`, `claim`
+     and `distribute`). So a balance held only within one block (a flash loan, a sandwich) earns nothing. `claimable`
+     counts queued ETH that a claim now would share out.
+   - **It waits while fewer than `MIN_ELIGIBLE` (1 ARCHV) can earn it**, so the per-token share stays bounded; the
+     dividend corrections use `SafeCastLib`.
+   - **`_swapBack` runs at most once a block**, and only on a sell of at least 0.01% of supply (never on a 0-token sell).
+   - **The constructor adopts an existing ARCHV/WETH pair** (`getPair`, in a `try`) instead of reverting.
+   - **`seedLiquidity(tokens)`** (owner, before launch): ARCHV and WETH into the pool and `mint` to the owner, in one call.
+   - **Transfers to `address(0)` revert**; `receive` takes ETH only from the router during the token's own swap.
+2. **`ArchiveSale.sol`: ticket handover is two steps.** `transferTicket` offers a ticket (or withdraws the offer with
+   `address(0)`); `acceptTicket` takes it, only from the receiver's own transaction (`msg.sender == tx.origin`).
+3. **`ArchiveBoard.sol`: new (Dec 1), never reviewed, low risk.** The series' public notice board for resales:
    `post(number, kind, data)` emits a log after checking the number is in the series, the kind and the size. Please
    confirm it can't hold value, keep state or affect anything else. The page code that reads it and trades through it
    (Tacit's OP_OTC and OP_BID) is in the optional row below.
+4. **`DeployArchive.s.sol` / `verify-archive.sh`:** the board (deployed at a CREATE2 address, `USE_BOARD`).
 
 Already decided and accepted (please don't re-report, but do say if one is worse than described): ARCHV trades
 untaxed anywhere other than its own V2 pair, including on Tacit (by decision) and on Uniswap v3/v4; removing V2
-liquidity is taxed as a buy unless exempt; the swap-back sells with no minimum output in small batches; the owner can
-exempt addresses. See "Known limits" below.
+liquidity is taxed as a buy unless exempt (and before launch only `removeLiquidity` to the owner works, not the `...ETH`
+versions); the swap-back sells with no minimum output in small batches, at most one a block; the owner can exempt
+addresses; ETH queued for holders waits while less than 1 ARCHV can earn it. See "Known limits" below.
 
 ## Scope
 
@@ -52,8 +50,8 @@ exempt addresses. See "Known limits" below.
 |---|---|---|---|
 | `contracts/src/ShieldedEdition.sol` | 139 | **high** | Base CDP controller: supply cap, collateral check, mint/close/liquidate/top-up hooks (`onlyPool`), redeem window, `tx.origin` minter gate. |
 | `contracts/src/ArchiveEdition.sol` | 212 | **high** | One piece: LP-share collateral, fee-index snapshot at mint, growth/files/backing views, `MIN_HOLD` before redeem, the sale hooks in `_afterMint`, live `tokenURI()`. |
-| `contracts/src/ArchiveSale.sol` | 228 | **high** | Tickets at a price (wallets only), the draw (lazy Fisher–Yates on the next block's hash, read from EIP-2935's history for 8191 blocks, then a fixed fallback), waves (`waveCap`), `mayMint` / `onPieceMinted` for pieces, artist controls, `withdraw`. |
-| `contracts/src/ArchiveToken.sol` | 252 | **high** | Solady ERC-20 minted only via the sale, once per piece, scaled by backing up to `MAX_SHARES`, plus a reserve share to the artist. **New (Dec 1, after both reviews): its Uniswap V2 pair, `launch()`, the time-based trading tax, the burn, the ETH swap-back and the pro-rata ETH dividends (`claim`).** Not yet reviewed by anyone else. |
+| `contracts/src/ArchiveSale.sol` | 240 | **high** | Tickets at a price (wallets only), the draw (lazy Fisher–Yates on the next block's hash, read from EIP-2935's history for 8191 blocks, then a fixed fallback), waves (`waveCap`), two-step ticket handover (`transferTicket` offers, `acceptTicket` takes, from the receiver's own transaction), `mayMint` / `onPieceMinted` for pieces, artist controls, `withdraw`. |
+| `contracts/src/ArchiveToken.sol` | 292 | **high** | Solady ERC-20 minted only via the sale, once per piece, scaled by backing up to `MAX_SHARES`, plus a reserve share to the artist. Its Uniswap V2 pair (adopted if it exists), `seedLiquidity`, `launch()`, the time-based trading tax, the burn, the ETH swap-back (once a block) and the pro-rata ETH dividends (queued, shared out a block late; `claim`). **Reviewed in the third review; this round: its fixes.** |
 | `contracts/src/ArchiveFactory.sol` | 56 | medium | CREATE2 deploys of pieces (salt = artist ‖ seed), `archiveOf(artist, seed)`. |
 | `contracts/script/DeployArchive.s.sol` | 362 | medium | Deploys renderer, factory, sale, token (CREATE2), links the token, deploys 512 pieces 4 per transaction; resumable; refuses mismatched settings. |
 | `contracts/src/ArchiveRenderer.sol` | 496 | low | View-only on-chain SVG renderer (assembly). Can't move value; worth checking it can't revert or run out of gas for any seed 1–512 / file count. |
@@ -99,9 +97,10 @@ Solady; forge-std. `ShieldedEditionFactory.sol` and the `art/` folder aren't use
    EIP-7825's 2^24 gas cap after forge's padding.
 10. The token's tax: only trades with `PAIR` are taxed, at exactly `taxBps` for the time since launch; the split is
     burn 56.25% / holders 37.5% / team 6.25% of each tax; nothing trades before launch except the owner's (or an exempt
-    address's) liquidity moves; the swap-back can't be used to block or redirect a trade; dividends are never more
-    than the ETH received, follow balances exactly across transfers, mints and burns, and exclude the pool and the
-    token; the owner can't change rates, split or pool, or exempt the pool.
+    address's) liquidity moves; the swap-back can't be used to block or redirect a trade, or forced more than once a
+    block; dividends are never more than the ETH received, follow balances exactly across transfers, mints and burns,
+    go only to balances held before the block's first movement, and exclude the pool and the token; nothing can make a
+    later mint's reward revert; the owner can't change rates, split or pool, or exempt the pool.
 11. The board (`ArchiveBoard`) holds nothing and changes nothing but its log: it can't receive value, keep state, or
     block, move or delay a trade, a mint or a redeem. A published redeem key gives nobody a way to take a piece's
     backing (liquidation and top-ups revert; a redeem must burn the note).
@@ -159,13 +158,33 @@ couldn't clone) found no way to steal, lose or freeze backing, and confirmed wit
    and 9.25B shares ≈ 5 ETH (up to 10M + 2.5M reserve tokens per piece); the script's default cap is now 1,000× the
    minimum.
 
+A third automated review (IMD, December 1, of commit `8a7cf7d`: math, flow, permissions, economics, then a judge who
+reproduced and merged) found 3 medium, 3 low and 2 info, all in the token and the ticket handover, all confirmed and
+fixed. Its three proofs are in `test/audit3/` and pass; the rest are in `test/ArchiveTokenAudit3.t.sol` and the fork
+tests.
+1. **Medium: a lone holder could overflow the dividend accounting and stop every later mint** (eligible supply pushed
+   to 1 wei, then distribute and claim back) → ETH waits while less than 1 ARCHV can earn it; `SafeCastLib` casts.
+2. **Medium: anyone could create the pair at the token's predictable address first, so the token couldn't deploy** →
+   the constructor adopts an existing pair. Fork test on the real V2 factory.
+3. **Medium: a 0-token "sell" forced swap-back batches, many per transaction, and borrowed ARCHV could take holders'
+   ETH within one transaction** → one swap-back a block, only on a sell of at least 0.01% of supply; holders' ETH is
+   shared out a block late, over balances held before that block's first movement.
+4. **Low: 1 wei of WETH and `sync()` before seeding blocked the router's `addLiquidityETH`, and a split workaround could
+   be front-run** → `seedLiquidity` adds the first liquidity in one call. Fork test with the grief on real V2.
+5. **Low: ARCHV sent to `address(0)` kept earning ETH nobody could claim** → transfers to `address(0)` revert.
+6. **Low: a ticket could still be handed to an undeployed smart account** → two-step handover; the receiver accepts
+   from its own transaction.
+7. **Info: before launch the router's `removeLiquidityETH*` can't pull liquidity** → documented (use `removeLiquidity`
+   to the owner).
+8. **Info: ETH sent by the router outside a swap-back was booked nowhere** → refused.
+
 ## Tests
 
 ```
 cd contracts
-forge test                                                   # 98 pass (local)
+forge test                                                   # 115 pass (local)
 RENDERER_PARITY_ALL=true forge test --match-path test/ArchiveRenderer.t.sol   # renderer = JS art for all 512 seeds
-MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'          # 16 pass on a mainnet fork (block 26,529,800)
+MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'          # 17 pass on a mainnet fork (block 26,529,800)
 ```
 
 - Local tests deploy Tacit's real `ConfidentialPool` and public AMM source; the SP1 verifier is the only stand-in.

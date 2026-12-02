@@ -351,8 +351,37 @@ contract ArchiveSaleTest is LiquidityHarness {
         vm.etch(delegated, abi.encodePacked(hex"ef0100", address(0xC0DE)));
         vm.prank(buyer, buyer);
         sale.transferTicket(0, delegated);
+        vm.prank(delegated, delegated);
+        sale.acceptTicket(0);
         (address holder,,,) = sale.ticket(0);
         assertEq(holder, delegated);
+    }
+
+    /// Audit (third review): an address with no code yet (an undeployed smart account) passes the wallet check, so a
+    /// ticket offered to it only moves when it accepts from its own transaction, which a contract never sends. Until
+    /// then the ticket stays the holder's, who can withdraw the offer.
+    function test_a_ticket_only_moves_when_its_receiver_accepts_from_its_own_wallet() public {
+        _open();
+        _buyAndDraw(buyer);
+        address counterfactual = makeAddr("undeployed safe");
+        vm.prank(buyer, buyer);
+        sale.transferTicket(0, counterfactual); // no code yet: allowed as an offer
+        (address holder,,,) = sale.ticket(0);
+        assertEq(holder, buyer, "still the holder's");
+        assertEq(sale.offeredTo(0), counterfactual);
+        // The account gets deployed; as a contract it can only call from inside someone's transaction.
+        vm.etch(counterfactual, hex"00");
+        vm.prank(counterfactual, buyer);
+        vm.expectRevert(ArchiveSale.NotAWallet.selector);
+        sale.acceptTicket(0);
+        vm.prank(other, other);
+        vm.expectRevert(ArchiveSale.NotHolder.selector);
+        sale.acceptTicket(0); // not offered to them
+        vm.prank(buyer, buyer);
+        sale.transferTicket(0, address(0)); // the holder withdraws the offer
+        assertEq(sale.offeredTo(0), address(0));
+        (holder,,,) = sale.ticket(0);
+        assertEq(holder, buyer);
     }
 
     // ───────────── minting ─────────────
@@ -405,6 +434,8 @@ contract ArchiveSaleTest is LiquidityHarness {
         sale.transferTicket(0, other);
         vm.prank(buyer, buyer);
         sale.transferTicket(0, other);
+        vm.prank(other, other);
+        sale.acceptTicket(0);
         ArchiveEdition piece = _piece(seed);
         bytes32 root = _lpNote(keccak256("lp"));
         ConfidentialPool.PublicValues memory pv = _mintPv(piece, keccak256("pos"), root);

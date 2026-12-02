@@ -58,6 +58,7 @@ contract ArchiveSale {
     event Bought(uint256 indexed ticket, address indexed holder, uint256 price);
     event Drawn(uint256 indexed ticket, uint32 indexed seed, address indexed holder);
     event TicketTransferred(uint256 indexed ticket, address indexed from, address indexed to);
+    event TicketOffered(uint256 indexed ticket, address indexed from, address indexed to);
     event PriceSet(uint256 price);
     event OpenSet(bool open);
     event PayoutSet(address payout);
@@ -103,6 +104,8 @@ contract ArchiveSale {
     /// @notice Pieces minted so far, and which.
     uint256 public mintedCount;
     mapping(uint32 seed => bool) public mintedSeed;
+    /// @notice A ticket's holder's pending offer of it (transferTicket), taken with acceptTicket (0 = none).
+    mapping(uint256 ticket => address) public offeredTo;
 
     modifier onlyArtist() {
         if (msg.sender != ARTIST) revert NotArtist();
@@ -143,17 +146,31 @@ contract ArchiveSale {
         return _drawReady(max);
     }
 
-    /// @notice Hand a ticket (drawn or not) to another wallet, which will then be the one allowed to mint it. The
-    ///         receiver must be a plain wallet (an EIP-7702 account counts), never a contract that couldn't mint.
+    /// @notice Offer a ticket (drawn or not) to another wallet; it becomes theirs when they `acceptTicket` (address(0)
+    ///         withdraws the offer). Two steps, because only a wallet that can send its own transactions can ever mint,
+    ///         and an address with no code yet (an undeployed smart account) can't be told apart from one until it acts.
     function transferTicket(uint256 ticket, address to) external {
         if (ticket >= _tickets.length) revert UnknownTicket();
-        if (to == address(0)) revert ZeroAddress();
-        if (!_isWallet(to)) revert NotAWallet();
+        if (to != address(0) && !_isWallet(to)) revert NotAWallet();
         Ticket storage t = _tickets[ticket];
         if (t.holder != msg.sender) revert NotHolder();
         if (t.seed != 0 && _minted(t.seed)) revert AlreadyMinted();
-        t.holder = to;
-        emit TicketTransferred(ticket, msg.sender, to);
+        offeredTo[ticket] = to;
+        emit TicketOffered(ticket, msg.sender, to);
+    }
+
+    /// @notice Take a ticket offered to you, from your own wallet in your own transaction (msg.sender == tx.origin, so
+    ///         you can mint it too: a plain wallet or an EIP-7702 account, never a contract).
+    function acceptTicket(uint256 ticket) external {
+        if (ticket >= _tickets.length) revert UnknownTicket();
+        if (msg.sender != offeredTo[ticket]) revert NotHolder();
+        if (msg.sender != tx.origin) revert NotAWallet();
+        Ticket storage t = _tickets[ticket];
+        if (t.seed != 0 && _minted(t.seed)) revert AlreadyMinted();
+        address from = t.holder;
+        t.holder = msg.sender;
+        delete offeredTo[ticket];
+        emit TicketTransferred(ticket, from, msg.sender);
     }
 
     // ───────────── the pieces ─────────────

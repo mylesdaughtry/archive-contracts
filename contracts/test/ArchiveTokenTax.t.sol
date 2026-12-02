@@ -170,7 +170,12 @@ contract ArchiveTokenTaxTest is Test {
         assertEq(token.balanceOf(carol), 1_500 ether);
     }
 
+    function _nextBlock() internal {
+        vm.roll(vm.getBlockNumber() + 1); // not block.number: via-IR may re-read it
+    }
+
     /// The kept share is sold for ETH on a later sell: 6/7 to holders (1.5 of 1.75), 1/7 to the team (0.25 of 1.75).
+    /// The holders' share is queued and shared out from the next block.
     function test_kept_tax_is_sold_for_eth_on_a_later_sell_holders_and_team_split_6_to_1() public {
         _seedAndLaunch();
         vm.warp(block.timestamp + 1 days);
@@ -180,8 +185,14 @@ contract ArchiveTokenTaxTest is Test {
         _sell(alice, 100 ether); // triggers the swap (kept >= 0.01% of supply)
         uint256 eth = kept * 0.001 ether / 1 ether;
         assertEq(token.teamOwed(), eth * 625 / 4_375);
-        assertEq(token.totalDistributed(), eth - eth * 625 / 4_375);
+        assertEq(token.pendingEth(), eth - eth * 625 / 4_375, "queued for holders");
+        assertEq(token.totalDistributed(), 0, "not shared out in the same block");
         assertEq(address(token).balance, eth);
+        _nextBlock();
+        vm.prank(bob);
+        token.claim(); // the first claim (or token movement) in a later block shares it out
+        assertEq(token.totalDistributed(), eth - eth * 625 / 4_375);
+        assertEq(token.pendingEth(), 0);
         token.payTeam();
         assertEq(team.balance, eth * 625 / 4_375);
         assertEq(token.teamOwed(), 0);
@@ -205,6 +216,8 @@ contract ArchiveTokenTaxTest is Test {
         assertEq(token.eligibleSupply(), 30_000 ether, "the pool's tokens don't earn");
         vm.deal(address(this), 100 ether);
         token.distribute{value: 30 ether}(); // 0.001 ETH per token
+        assertEq(token.claimable(alice), 0, "shared out from the next block");
+        _nextBlock();
         assertApproxEqAbs(token.claimable(alice), 10 ether, 1);
         assertApproxEqAbs(token.claimable(artist), 10 ether, 1);
         assertEq(token.claimable(pair), 0);
@@ -216,6 +229,7 @@ contract ArchiveTokenTaxTest is Test {
         assertEq(token.claimable(carol), 0);
 
         token.distribute{value: 30 ether}();
+        _nextBlock();
         assertApproxEqAbs(token.claimable(alice), 15 ether, 2);
         assertApproxEqAbs(token.claimable(carol), 5 ether, 2);
         assertApproxEqAbs(token.claimable(bob), 20 ether, 2);
@@ -236,7 +250,9 @@ contract ArchiveTokenTaxTest is Test {
         assertFalse(ok, "only the router's swap pays ETH in directly");
         vm.prank(alice);
         token.distribute{value: 1 ether}();
-        assertEq(token.totalDistributed(), 1 ether);
+        assertEq(token.pendingEth(), 1 ether);
+        _nextBlock();
+        assertApproxEqAbs(token.claimable(alice) + token.claimable(bob) + token.claimable(artist), 1 ether, 3);
     }
 
     // ───────────── the owner ─────────────

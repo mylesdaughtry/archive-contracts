@@ -36,6 +36,22 @@ interface IUniswapV2Router02Fork {
         uint256 deadline
     ) external;
 }
+interface IUniswapV2FactoryFork {
+    function getPair(address, address) external view returns (address);
+    function createPair(address, address) external returns (address);
+}
+
+interface IUniswapV2PairFork {
+    function sync() external;
+    function balanceOf(address) external view returns (uint256);
+    function getReserves() external view returns (uint112, uint112, uint32);
+}
+
+interface IWETHFork {
+    function deposit() external payable;
+    function transfer(address, uint256) external returns (bool);
+}
+
 import {ShieldedEdition} from "../../src/ShieldedEdition.sol";
 import {Base64} from "solady/utils/Base64.sol";
 import {LibString} from "solady/utils/LibString.sol";
@@ -566,9 +582,10 @@ contract ArchiveMainnetForkTest is Test {
         assertGt(buyer.balance, buyerEth);
 
         uint256 teamEth = token.teamOwed();
-        uint256 holdersEth = token.totalDistributed();
+        uint256 holdersEth = token.pendingEth(); // queued: shared out from the next block
         assertGt(holdersEth, 0, "the kept tax was sold for ETH");
         assertApproxEqAbs(teamEth * 4_375, (teamEth + holdersEth) * 625, 4_375, "team 0.25 : holders 1.5");
+        vm.roll(vm.getBlockNumber() + 1);
         assertEq(token.claimable(pair), 0);
         uint256 owed = token.claimable(buyer);
         assertGt(owed, 0);
@@ -585,6 +602,58 @@ contract ArchiveMainnetForkTest is Test {
         vm.prank(buyer);
         router.swapExactETHForTokensSupportingFeeOnTransferTokens{value: 0.1 ether}(0, buyPath, buyer, block.timestamp);
         assertEq(token.balanceOf(buyer) - bal, quoted - quoted * 400 / 10_000, "4% from a day on");
+    }
+
+    /// Third review: the pool's address is predictable, so anyone could create it first (the constructor now adopts it),
+    /// and anyone could leave 1 wei of WETH in it and sync, which makes the router's addLiquidityETH revert on the empty
+    /// pool: `seedLiquidity` adds the first liquidity in one call anyway, LP to the owner. Real Uniswap V2 throughout.
+    function test_fork_a_griefed_pool_is_adopted_and_seeded() public onlyFork {
+        IUniswapV2Router02Fork router = IUniswapV2Router02Fork(0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D);
+        IUniswapV2FactoryFork factory = IUniswapV2FactoryFork(0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f);
+        address weth = router.WETH();
+        address artist = makeAddr("griefed artist");
+        address griefer = makeAddr("griefer");
+        // The pair, created for the token's address before the token exists.
+        address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
+        vm.prank(griefer);
+        address early = factory.createPair(predicted, weth);
+
+        ArchiveToken token = new ArchiveToken(
+            "Archive", "ARCHV", address(this), artist, artist, address(router), 10_000 ether, 9_250_000_000, 2_500
+        );
+        assertEq(address(token), predicted);
+        assertEq(token.PAIR(), early, "the existing pair is adopted");
+        token.reward(artist, 9_250_000_000, 9_250_000);
+
+        // Once the token exists (sync reads its balance): 1 wei of WETH left in the pool, synced.
+        vm.deal(griefer, 1 ether);
+        vm.startPrank(griefer);
+        IWETHFork(weth).deposit{value: 1}();
+        IWETHFork(weth).transfer(early, 1);
+        IUniswapV2PairFork(early).sync();
+        vm.stopPrank();
+
+        vm.deal(artist, 20 ether);
+        vm.startPrank(artist);
+        token.approve(address(router), type(uint256).max);
+        vm.expectRevert(); // UniswapV2Library: INSUFFICIENT_LIQUIDITY
+        router.addLiquidityETH{value: 10 ether}(address(token), 10_000_000 ether, 0, 0, artist, block.timestamp);
+        uint256 lp = token.seedLiquidity{value: 10 ether}(10_000_000 ether);
+        vm.stopPrank();
+        assertGt(lp, 0);
+        assertEq(IUniswapV2PairFork(early).balanceOf(artist), lp, "the LP goes to the owner");
+        (uint112 r0, uint112 r1,) = IUniswapV2PairFork(early).getReserves();
+        assertGt(uint256(r0) * uint256(r1), 0, "the pool is live");
+
+        vm.prank(artist);
+        token.launch();
+        address buyer = makeAddr("griefed buyer");
+        address[] memory buyPath = new address[](2);
+        (buyPath[0], buyPath[1]) = (weth, address(token));
+        vm.deal(buyer, 1 ether);
+        vm.prank(buyer);
+        router.swapExactETHForTokensSupportingFeeOnTransferTokens{value: 0.1 ether}(0, buyPath, buyer, block.timestamp);
+        assertGt(token.balanceOf(buyer), 0, "and it trades");
     }
 
     /// ARCHV on Tacit (allowed, untaxed; decided December 1): anyone can register it as a Tacit asset, open an

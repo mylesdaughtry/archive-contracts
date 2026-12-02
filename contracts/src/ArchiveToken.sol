@@ -2,6 +2,7 @@
 pragma solidity 0.8.36;
 
 import {ERC20} from "solady/tokens/ERC20.sol";
+import {SafeCastLib} from "solady/utils/SafeCastLib.sol";
 
 interface IUniswapV2RouterLike {
     function factory() external view returns (address);
@@ -16,7 +17,17 @@ interface IUniswapV2RouterLike {
 }
 
 interface IUniswapV2FactoryLike {
+    function getPair(address tokenA, address tokenB) external view returns (address pair);
     function createPair(address tokenA, address tokenB) external returns (address pair);
+}
+
+interface IUniswapV2PairLike {
+    function mint(address to) external returns (uint256 liquidity);
+}
+
+interface IWETHLike {
+    function deposit() external payable;
+    function transfer(address to, uint256 value) external returns (bool);
 }
 
 /// @title ArchiveToken (ARCHV)
@@ -38,11 +49,13 @@ interface IUniswapV2FactoryLike {
 ///         Every tax splits the same way, as 1.5 / 2.25 / 0.25 of 4: 37.5% to ARCHV holders as ETH, 56.25% burned at
 ///         once, 6.25% to the team as ETH. The ETH shares are sold for ETH in small batches on later sells.
 ///
-///         **ETH to holders.** Each ARCHV holder earns ETH in proportion to their balance, from the moment they hold
-///         it, and takes it with `claim()`. The pool and this contract don't earn; burned tokens are gone.
+///         **ETH to holders.** Each ARCHV holder earns ETH in proportion to their balance and takes it with `claim()`.
+///         ETH for holders (from the tax, or anyone's `distribute`) is queued and shared out over the balances held at
+///         the first token movement or claim in a later block, before that movement: a balance held only within one
+///         block (a flash loan, a sandwich) never earns. The pool and this contract don't earn; burned tokens are gone.
 ///
 ///         **Before launch** nothing can trade: only the owner (or an address it exempts) can move tokens into or out
-///         of the pool, to add the first liquidity. The owner launches once; it can exempt addresses from the tax
+///         of the pool, to add the first liquidity (`seedLiquidity`, in one call). The owner launches once; it can exempt addresses from the tax
 ///         (never the pool), and can renounce after launch. There is no other mint path and no way to change the
 ///         rates, the split or the pool.
 contract ArchiveToken is ERC20 {
@@ -54,12 +67,14 @@ contract ArchiveToken is ERC20 {
     error NotRouter();
     error NothingToClaim();
     error EthTransferFailed();
+    error ZeroAddress();
 
     event Rewarded(address indexed minter, uint256 shares, uint256 amount, uint256 reserve);
     event Launched(uint256 at);
     event Taxed(address indexed from, address indexed to, uint256 amount, uint256 tax, uint256 burned);
     event SwappedForEth(uint256 tokens, uint256 eth, uint256 toHolders, uint256 toTeam);
-    event Distributed(address indexed by, uint256 eth);
+    event Queued(address indexed by, uint256 eth);
+    event Distributed(uint256 eth, uint256 eligibleSupply);
     event Claimed(address indexed holder, uint256 eth);
     event TeamPaid(address indexed team, uint256 eth);
     event TaxExemptSet(address indexed account, bool exempt);
@@ -83,6 +98,9 @@ contract ArchiveToken is ERC20 {
     uint256 public constant TEAM_SHARE = 625; // 0.25 of 4
 
     uint256 internal constant MAGNITUDE = 2 ** 128;
+    /// @notice ETH for holders waits while fewer than this many tokens can earn it: a tiny eligible supply would make
+    ///         the per-token share huge (and, pushed far enough, overflow the accounting).
+    uint256 public constant MIN_ELIGIBLE = 1e18;
 
     /// @notice The series' sale: the only caller of `reward`, once per minted piece.
     address public immutable SALE;
@@ -109,8 +127,10 @@ contract ArchiveToken is ERC20 {
 
     /// @notice ETH owed to the team, paid out by `payTeam()`.
     uint256 public teamOwed;
-    /// @notice ETH received while no one could earn it (no eligible supply yet); handed out with the next payment.
-    uint256 public undistributed;
+    /// @notice ETH for holders not shared out yet, and the block it last grew in: it's shared over the balances held at
+    ///         the first token movement or claim in a later block (and once at least MIN_ELIGIBLE tokens can earn it).
+    uint256 public pendingEth;
+    uint256 public pendingBlock;
     /// @notice All ETH ever handed to holders, and what each holder has taken.
     uint256 public totalDistributed;
     mapping(address => uint256) public claimed;
@@ -118,6 +138,7 @@ contract ArchiveToken is ERC20 {
     uint256 internal _magPerShare;
     mapping(address => int256) internal _corrections;
     bool internal _swapping;
+    uint256 internal _lastSwapBlock;
 
     string internal _name;
     string internal _symbol;
@@ -150,7 +171,13 @@ contract ArchiveToken is ERC20 {
         address pair;
         if (router != address(0)) {
             weth = IUniswapV2RouterLike(router).WETH();
-            pair = IUniswapV2FactoryLike(IUniswapV2RouterLike(router).factory()).createPair(address(this), weth);
+            IUniswapV2FactoryLike f = IUniswapV2FactoryLike(IUniswapV2RouterLike(router).factory());
+            // The pair's address is predictable, so anyone can create it first: adopt it rather than revert. A pair made
+            // early holds no ARCHV (nothing moves into it before launch but the owner's seed) and gives its maker nothing.
+            try f.getPair(address(this), weth) returns (address existing) {
+                pair = existing;
+            } catch {}
+            if (pair == address(0)) pair = f.createPair(address(this), weth);
         }
         ROUTER = router;
         WETH = weth;
@@ -178,6 +205,7 @@ contract ArchiveToken is ERC20 {
     /// @notice Called by the sale when a piece is minted with `shares` of backing (its minimum is `minShares`).
     function reward(address minter, uint256 shares, uint256 minShares) external {
         if (msg.sender != SALE) revert OnlySale();
+        _shareOut();
         (uint256 amount, uint256 extra) = quote(shares, minShares);
         _mint(minter, amount);
         if (extra != 0) _mint(RESERVE, extra);
@@ -209,6 +237,8 @@ contract ArchiveToken is ERC20 {
     }
 
     function _move(address from, address to, uint256 amount) internal {
+        if (to == address(0)) revert ZeroAddress(); // a balance at address(0) would earn ETH nobody can claim
+        _shareOut(); // before any balance moves: queued ETH goes to who held before this block
         address pair = PAIR;
         bool buy = from == pair;
         bool sell = to == pair;
@@ -218,7 +248,7 @@ contract ArchiveToken is ERC20 {
                 // Nothing trades before launch: only the owner (or an exempt address) seeds or pulls liquidity.
                 if (!exempt && from != owner && to != owner) revert NotLaunched();
             } else if (!exempt) {
-                if (sell) _swapBack();
+                if (sell) _swapBack(amount);
                 uint256 tax = amount * taxBps(sell) / 10_000;
                 if (tax != 0) {
                     uint256 burned = tax * BURN_SHARE / 10_000;
@@ -233,11 +263,13 @@ contract ArchiveToken is ERC20 {
     }
 
     /// @dev Sells the holders' and team's tokens for ETH, in batches of at most 0.2% of supply once 0.01% has built up,
-    ///      so no single sell moves the price much. A failed swap never blocks the trade that triggered it.
-    function _swapBack() internal {
+    ///      so no single sell moves the price much: at most once a block, and only on a sell of at least 0.01% of supply
+    ///      (so a 0-token "sell" can't force batches). A failed swap never blocks the trade that triggered it.
+    function _swapBack(uint256 sellAmount) internal {
         uint256 threshold = totalSupply() / 10_000;
         uint256 pending = balanceOf(address(this));
-        if (threshold == 0 || pending < threshold) return;
+        if (threshold == 0 || sellAmount < threshold || pending < threshold || _lastSwapBlock == block.number) return;
+        _lastSwapBlock = block.number;
         uint256 amount = pending < threshold * 20 ? pending : threshold * 20;
         _swapping = true;
         _approve(address(this), ROUTER, amount);
@@ -250,7 +282,7 @@ contract ArchiveToken is ERC20 {
             uint256 eth = address(this).balance - before;
             uint256 team = eth * TEAM_SHARE / (HOLDERS_SHARE + TEAM_SHARE);
             teamOwed += team;
-            _distribute(eth - team);
+            _queue(eth - team);
             emit SwappedForEth(amount, eth, eth - team, team);
         } catch {
             _approve(address(this), ROUTER, 0);
@@ -258,16 +290,18 @@ contract ArchiveToken is ERC20 {
         _swapping = false;
     }
 
-    /// @notice Only the router's swap pays ETH in this way; anyone can add ETH for holders with `distribute`.
+    /// @notice Only the router, during this contract's own swap, pays ETH in this way (ETH sent here any other way would
+    ///      be booked nowhere); anyone can add ETH for holders with `distribute`.
     receive() external payable {
-        if (msg.sender != ROUTER) revert NotRouter();
+        if (msg.sender != ROUTER || !_swapping) revert NotRouter();
     }
 
     // ───────────── ETH to holders ─────────────
 
-    /// @notice Hand `msg.value` to ARCHV holders, in proportion to their balances.
+    /// @notice Hand `msg.value` to ARCHV holders, in proportion to their balances (shared out from the next block on).
     function distribute() external payable {
-        _distribute(msg.value);
+        _shareOut();
+        _queue(msg.value);
     }
 
     /// @notice ARCHV that earns ETH: everything except the pool's and this contract's.
@@ -275,14 +309,17 @@ contract ArchiveToken is ERC20 {
         return totalSupply() - balanceOf(PAIR) - balanceOf(address(this));
     }
 
-    /// @notice ETH `holder` can take now.
+    /// @notice ETH `holder` can take now (counting queued ETH that would be shared out by a claim now).
     function claimable(address holder) public view returns (uint256) {
         if (_excluded(holder)) return 0;
-        int256 earned = int256(_magPerShare * balanceOf(holder)) + _corrections[holder];
-        return uint256(earned) / MAGNITUDE - claimed[holder];
+        uint256 mag = _magPerShare;
+        if (_due()) mag += pendingEth * MAGNITUDE / eligibleSupply();
+        int256 earned = SafeCastLib.toInt256(mag * balanceOf(holder)) + _corrections[holder];
+        return SafeCastLib.toUint256(earned) / MAGNITUDE - claimed[holder];
     }
 
     function claim() external returns (uint256 eth) {
+        _shareOut();
         eth = claimable(msg.sender);
         if (eth == 0) revert NothingToClaim();
         claimed[msg.sender] += eth;
@@ -300,18 +337,28 @@ contract ArchiveToken is ERC20 {
         if (!ok) revert EthTransferFailed();
     }
 
-    function _distribute(uint256 eth) internal {
-        uint256 supply = eligibleSupply();
-        if (supply == 0) {
-            undistributed += eth;
-            return;
-        }
-        eth += undistributed;
-        undistributed = 0;
+    function _queue(uint256 eth) internal {
         if (eth == 0) return;
+        pendingEth += eth;
+        pendingBlock = block.number;
+        emit Queued(msg.sender, eth);
+    }
+
+    /// @dev Queued ETH can be shared out: it was queued in an earlier block, and enough tokens can earn it.
+    function _due() internal view returns (bool) {
+        return pendingEth != 0 && block.number > pendingBlock && eligibleSupply() >= MIN_ELIGIBLE;
+    }
+
+    /// @dev Shares queued ETH out over today's balances. Called before any balance moves (and before a claim), so it
+    ///      goes to whoever held through the end of an earlier block.
+    function _shareOut() internal {
+        if (!_due()) return;
+        uint256 eth = pendingEth;
+        uint256 supply = eligibleSupply();
+        pendingEth = 0;
         _magPerShare += eth * MAGNITUDE / supply;
         totalDistributed += eth;
-        emit Distributed(msg.sender, eth);
+        emit Distributed(eth, supply);
     }
 
     function _excluded(address a) internal view returns (bool) {
@@ -323,12 +370,26 @@ contract ArchiveToken is ERC20 {
     function _afterTokenTransfer(address from, address to, uint256 amount) internal override {
         uint256 mag = _magPerShare;
         if (mag == 0) return;
-        int256 c = int256(mag * amount);
+        int256 c = SafeCastLib.toInt256(mag * amount);
         if (from != address(0) && !_excluded(from)) _corrections[from] += c;
         if (to != address(0) && !_excluded(to)) _corrections[to] -= c;
     }
 
     // ───────────── the owner (the artist) ─────────────
+
+    /// @notice Add the first liquidity before launch, in one call: `tokens` ARCHV from the owner and `msg.value` ETH (as
+    ///         WETH) go into the pool, and the pool mints its LP tokens to the owner. Atomic, so nobody can take the LP
+    ///         in between, and it works even if someone left WETH in the pool and synced (which blocks the router's
+    ///         addLiquidityETH on an empty pool).
+    function seedLiquidity(uint256 tokens) external payable returns (uint256 liquidity) {
+        if (msg.sender != owner) revert NotOwner();
+        if (launchedAt != 0) revert AlreadyLaunched();
+        if (PAIR == address(0) || tokens == 0 || msg.value == 0) revert BadConfig();
+        _move(msg.sender, PAIR, tokens);
+        IWETHLike(WETH).deposit{value: msg.value}();
+        if (!IWETHLike(WETH).transfer(PAIR, msg.value)) revert EthTransferFailed();
+        liquidity = IUniswapV2PairLike(PAIR).mint(msg.sender);
+    }
 
     /// @notice Open trading. Once; the tax schedule counts from now.
     function launch() external {
