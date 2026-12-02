@@ -112,6 +112,11 @@ contract DeployArchive is Script {
         Result memory r;
         vm.startBroadcast();
         (, r.artist,) = vm.readCallers();
+        // The broadcasting wallet becomes the series' artist for good (sale admin, every piece's ARTIST, the token's owner
+        // and reserve). On mainnet, name it in ARTIST so a run from the wrong keystore stops before anything is sent.
+        address expected = vm.envOr("ARTIST", address(0));
+        if (block.chainid == 1) require(expected != address(0), "set ARTIST=<the artist wallet>: the broadcasting wallet becomes the series' artist for good");
+        if (expected != address(0)) require(r.artist == expected, "the broadcasting wallet is not ARTIST: use the artist's keystore (or fix ARTIST)");
         r.renderer = _renderer(s, r);
         r.factory = _factory(s, r);
         if (s.useSale) r.sale = _sale(s, r);
@@ -323,6 +328,7 @@ contract DeployArchive is Script {
             require(e.MINTER() == s.minter && e.SALE() == address(r.sale), "existing pieces use another MINTER or sale");
             require(e.LP_POOL_ID() == s.lpPoolId && e.POOL() == s.pool, "existing pieces use another pool");
             require(keccak256(bytes(e.name())) == keccak256(bytes(s.name)), "existing pieces use another NAME");
+            require(keccak256(bytes(e.description())) == keccak256(bytes(s.description)), "existing pieces use another DESCRIPTION");
             return; // one is enough: every piece of a run shares one config
         }
     }

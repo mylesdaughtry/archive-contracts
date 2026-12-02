@@ -37,7 +37,8 @@ Every piece points at one `ArchiveSale` and accepts a mint only from the wallet 
 
 1. **Buy.** A collector pays the artist's `price` and gets a ticket. The ETH is the artist's (`withdraw`).
 2. **Draw.** Once the block after the purchase exists, its hash draws a random number not yet drawn (a lazy
-   Fisher–Yates over 1–512, in purchase order). Nobody, the buyer included, knows it when buying. Anyone can call
+   Fisher–Yates over 1–512, in purchase order). The buyer can't know or choose it when buying (the builder of that block
+   could steer it; see AUDIT.md, known limits). Anyone can call
    `draw`; each `buy` and each new wave (`setWaveCap`) also draw older pending tickets. A ticket's number is fixed once its
    deciding block exists, however late the draw: the hash comes from the EVM for 256 blocks, then from EIP-2935's
    history contract for 8191 (~27 h). Only a ticket nobody draws for longer gets a fixed fallback number, never a fresh
@@ -79,7 +80,7 @@ accepts only an `ArchiveToken` whose `SALE` is this sale, since a wrong link cou
 **Trading and the tax.** The token makes its Uniswap V2 ARCHV/WETH pair when it's deployed (`PAIR`; it adopts the pair if someone created it
 first). The owner adds the first liquidity with `seedLiquidity` (ARCHV and ETH into the pool, LP minted to the owner,
 in one call). Nothing trades
-until the owner (the artist) adds the first liquidity and calls `launch()`. Only trades with `PAIR` are taxed (out of
+until the owner (the artist) adds the first liquidity and calls `launch()`, which refuses until the pool is seeded. Only trades with `PAIR` are taxed (out of
 it = buy, into it = sell); wallet transfers never are. From launch: sells 90%, 10 points less each minute, 10% from
 minute 8; buys 20%, then 10% from minute 1; both 10% until 24 hours, then 4% for good (`taxBps`). Every tax splits
 1.5 / 2.25 / 0.25 of 4: 56.25% burned at once; 37.5% (holders) and 6.25% (`TEAM`) kept as ARCHV and sold for ETH on
@@ -157,9 +158,9 @@ lib/tacit       github.com/z0r0z/tacit          @ 71237ffffe             the con
 solc 0.8.36 (forge downloads it on the first build).
 
 ```
-forge test                                                   # 98 pass; 16 fork + 16 full-parity tests skip
+forge test                                                   # 117 pass; 16 full-parity tests skip
 RENDERER_PARITY_ALL=true forge test --match-path test/ArchiveRenderer.t.sol                       # 21 pass, ~3 min
-MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*' -vv   # 16 pass
+MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*' -vv   # 17 pass
 ```
 
 The fork is pinned to block 26,529,800 (`FORK_BLOCK` overrides it), so the RPC must serve historical state.
@@ -199,7 +200,8 @@ token to the sale, deploys the `ArchiveBoard` (`USE_BOARD`, on by default), then
   minimum LP shares behind each piece) and `BPS_PER_FILE` (fee growth per new file). On November 30, 20M TAC/cETH
   shares were worth about 0.0057 ETH + 8.35 TAC (≈ 0.01 ETH); the script prints what the value you pick is worth.
 - **The sale:** deployed with the series (`USE_SALE=true` by default) and set on every piece. `PRICE` (wei) sets the
-  price; it starts closed, and the artist opens it with `cast send <sale> "setOpen(bool)" true`. On a rerun the sale
+  price; it starts closed, and the artist opens it with `cast send <sale> "setOpen(bool)" true`, which refuses until
+  the price is set and every piece exists (and the price can't go to 0 while open). On a rerun the sale
   is read back from an existing piece, so new pieces can't point at a second sale.
 - **The series' values are decided** (November 30; updated December 1) and saved in `script/archive.env`. A collector
   pays about 0.008 ETH in all at the minimum: `SHARES_PER_PIECE=9250000` is the backing (≈ 0.005 ETH on December 1, the
@@ -214,13 +216,13 @@ token to the sale, deploys the `ArchiveBoard` (`USE_BOARD`, on by default), then
   `cast send <sale> "setWaveCap(uint256)" 256 --account <keystore>`, then 384, then 512.
 - **The token** (`USE_TOKEN=true` by default, with the sale): `TOKEN_NAME`/`TOKEN_SYMBOL` ("Archive"/ARCHV in
   `archive.env`, decided December 1), `TOKEN_PER_MINIMUM` (10,000 × 10^18), `TOKEN_MAX_SHARES` (9,250,000,000 ≈ 5 ETH on December 1;
-  defaults to 26 × `SHARES_PER_PIECE`), `TOKEN_RESERVE_BPS` (2,500). All fixed once deployed. On a rerun the sale's
+  defaults to 1,000 × `SHARES_PER_PIECE`), `TOKEN_RESERVE_BPS` (2,500). All fixed once deployed. On a rerun the sale's
   linked token is reused.
 - **Hold:** `MIN_HOLD` (seconds; `archive.env`: 86,400 = 24 hours, the default) is how long a piece's backing must stay
   in after its mint before it can be redeemed (`ArchiveEdition.MIN_HOLD`, `unlocksAt()`; an early redeem reverts
   `HeldUntil(unlocksAt)`). Fixed once deployed. The 2-piece test series (`archive-test.env`) uses 600.
 - **Optional:** `NAME`, `DESCRIPTION`, `REDEEM_WINDOW` (seconds, 0 = forever), `MINTER` (instead of the sale),
-  `FIRST_SEED`/`LAST_SEED`, `CHUNK` (default 5), `SALT`, and `RENDERER`/`FACTORY` to reuse existing ones. Off
+  `FIRST_SEED`/`LAST_SEED`, `CHUNK` (default 4), `SALT`, and `RENDERER`/`FACTORY` to reuse existing ones. Off
   mainnet, `POOL` and `LP_POOL_ID` are required.
 - **4 pieces per transaction.** Mainnet caps a transaction at 2^24 = 16,777,216 gas (EIP-7825, live since Fusaka),
   and forge sends each transaction with its gas estimate padded (measured ~1.46× the gas used). A piece uses ~2.27M
@@ -229,7 +231,7 @@ token to the sale, deploys the `ArchiveBoard` (`USE_BOARD`, on by default), then
   and `GAS_ESTIMATE_MULTIPLIER=100` it allows 6.
 - **It resumes.** Pieces the broadcasting artist already has are skipped and an existing renderer/factory/sale/token
   is reused, so after a failed or partial run, run the same command again. A rerun refuses settings that differ from
-  the existing pieces' (minimum, pace, redeem window, pool, sale, name), and applies `PRICE`/`WAVE_CAP` only before the
+  the existing pieces' (minimum, pace, redeem window, pool, sale, name, description), and applies `PRICE`/`WAVE_CAP` only before the
   sale starts, so it never undoes a price or wave changed by hand.
 - **Cost:** 135 transactions (renderer, factory, sale, price, wave, token, token link, 128 batches), ~1.17B gas: about
   0.07–0.12 ETH at December 1's 0.06–0.1 gwei base fees; forge asks for up to ~0.2–0.3 ETH up front for gas-price swings.
@@ -250,7 +252,8 @@ POOL=<pool> LP_POOL_ID=<poolId> SHARES_PER_PIECE=<n> BPS_PER_FILE=<n> \
 ```
 
 Use a keystore (`cast wallet import`) or `--ledger`; never put a private key in a file or shell history. The
-broadcasting address becomes each piece's `ARTIST`. Verify the renderer and factory with `forge verify-contract`;
+broadcasting address becomes each piece's `ARTIST`, so on mainnet the script requires `ARTIST=<that address>` and
+refuses to run from any other wallet. Verify the renderer and factory with `forge verify-contract`;
 each piece is an `ArchiveEdition`, verified with its `constructorArgs` from the deployments file.
 
 **Tested:** a dry run against live mainnet on December 1 with `archive.env` (512 pieces and the token, 135
@@ -296,7 +299,7 @@ proof program (pinned mainnet ELF `elf/cxfer-guest`, sha256 `f7bc327d…`, vkey 
 
 | Claim | Result |
 |---|---|
-| Pixels match the float JS renderer: palette, every file 0–99, all five covers, the collection at 1–5 volumes, and the drawn archive at 1, 2, 20, 21, 41, 61, 76, 81 and 100 files, for **all 256 seeds** | ✅ 0 mismatches |
+| Pixels match the float JS renderer: palette, every file 0–99, all five covers, the collection at 1–5 volumes, and the drawn archive at 1, 2, 20, 21, 41, 61, 76, 81 and 100 files, for **all 512 seeds** | ✅ 0 mismatches |
 | `renderer_parity.json` regenerated independently from `art/render-archive.mjs` | ✅ byte-identical |
 | 37 SVGs (empty, partial, sealed, > 100 files) match a reference built from the JS pixels, byte for byte | ✅ |
 | `tokenSvg` gas: 0.15M empty, 6.7M at 21 files, 19.2M at 76, 24.6M worst (99 files); `tokenURI()` peaks ~24.9M, under geth's 50M `eth_call` cap | ✅ |

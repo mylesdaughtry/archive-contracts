@@ -15,7 +15,8 @@ into `contracts/lib/` (no submodules), so a plain `git clone` builds and tests.
 
 ## This round: what changed since the last review
 
-The last review (the third; IMD, December 1) was of commit `8a7cf7d`. Since then (200 lines added, 37 removed in `src/` and `script/`):
+The last outside review (the third; IMD, December 1) was of commit `8a7cf7d`. Since then (244 lines added, 39 removed in
+`src/` and `script/`), including the guards from our own internal review of `1132df4` (item 5):
 
 1. **`ArchiveToken.sol`: the fixes for the third review's findings. The main focus.** Please confirm each is closed and
    nothing new opened:
@@ -37,6 +38,16 @@ The last review (the third; IMD, December 1) was of commit `8a7cf7d`. Since then
    confirm it can't hold value, keep state or affect anything else. The page code that reads it and trades through it
    (Tacit's OP_OTC and OP_BID) is in the optional row below.
 4. **`DeployArchive.s.sol` / `verify-archive.sh`:** the board (deployed at a CREATE2 address, `USE_BOARD`).
+5. **Guards from the internal review of `1132df4`** (no critical, high or medium; see "Already reviewed"). Mistake-proofing
+   for the artist, not fixes for an outside attack:
+   - **`ArchiveSale.setOpen(true)`** refuses (`NotReady`) until a price is set and every piece N° 001–SIZE exists. The
+     series check loops over the factory once, then is remembered (`complete`). `setPrice(0)` is refused while open.
+   - **`ArchiveToken.launch()`** refuses (`NotSeeded`) until the pool holds ARCHV and has minted LP tokens, so launching
+     early can no longer lock out `seedLiquidity` (which works only before launch).
+   - **`DeployArchive.s.sol`:** on mainnet the script requires `ARTIST` and stops before sending anything if another
+     wallet is broadcasting (that wallet becomes the series' artist for good); a resumed run refuses a different
+     `DESCRIPTION`.
+   - **Wording:** the NatSpec, README and page no longer say nobody can choose the number (a block builder can steer it).
 
 Already decided and accepted (please don't re-report, but do say if one is worse than described): ARCHV trades
 untaxed anywhere other than its own V2 pair, including on Tacit (by decision) and on Uniswap v3/v4; removing V2
@@ -50,10 +61,10 @@ addresses; ETH queued for holders waits while less than 1 ARCHV can earn it. See
 |---|---|---|---|
 | `contracts/src/ShieldedEdition.sol` | 139 | **high** | Base CDP controller: supply cap, collateral check, mint/close/liquidate/top-up hooks (`onlyPool`), redeem window, `tx.origin` minter gate. |
 | `contracts/src/ArchiveEdition.sol` | 212 | **high** | One piece: LP-share collateral, fee-index snapshot at mint, growth/files/backing views, `MIN_HOLD` before redeem, the sale hooks in `_afterMint`, live `tokenURI()`. |
-| `contracts/src/ArchiveSale.sol` | 240 | **high** | Tickets at a price (wallets only), the draw (lazy Fisher–Yates on the next block's hash, read from EIP-2935's history for 8191 blocks, then a fixed fallback), waves (`waveCap`), two-step ticket handover (`transferTicket` offers, `acceptTicket` takes, from the receiver's own transaction), `mayMint` / `onPieceMinted` for pieces, artist controls, `withdraw`. |
-| `contracts/src/ArchiveToken.sol` | 292 | **high** | Solady ERC-20 minted only via the sale, once per piece, scaled by backing up to `MAX_SHARES`, plus a reserve share to the artist. Its Uniswap V2 pair (adopted if it exists), `seedLiquidity`, `launch()`, the time-based trading tax, the burn, the ETH swap-back (once a block) and the pro-rata ETH dividends (queued, shared out a block late; `claim`). **Reviewed in the third review; this round: its fixes.** |
+| `contracts/src/ArchiveSale.sol` | 252 | **high** | Tickets at a price (wallets only), the draw (lazy Fisher–Yates on the next block's hash, read from EIP-2935's history for 8191 blocks, then a fixed fallback), waves (`waveCap`), two-step ticket handover (`transferTicket` offers, `acceptTicket` takes, from the receiver's own transaction), `mayMint` / `onPieceMinted` for pieces, artist controls (opening only once priced and complete), `withdraw`. |
+| `contracts/src/ArchiveToken.sol` | 303 | **high** | Solady ERC-20 minted only via the sale, once per piece, scaled by backing up to `MAX_SHARES`, plus a reserve share to the artist. Its Uniswap V2 pair (adopted if it exists), `seedLiquidity`, `launch()` (only once seeded), the time-based trading tax, the burn, the ETH swap-back (once a block) and the pro-rata ETH dividends (queued, shared out a block late; `claim`). **Reviewed in the third review; this round: its fixes.** |
 | `contracts/src/ArchiveFactory.sol` | 56 | medium | CREATE2 deploys of pieces (salt = artist ‖ seed), `archiveOf(artist, seed)`. |
-| `contracts/script/DeployArchive.s.sol` | 362 | medium | Deploys renderer, factory, sale, token (CREATE2), links the token, deploys 512 pieces 4 per transaction; resumable; refuses mismatched settings. |
+| `contracts/script/DeployArchive.s.sol` | 389 | medium | Deploys renderer, factory, sale, token (CREATE2), links the token, deploys 512 pieces 4 per transaction; resumable; refuses mismatched settings; on mainnet, refuses a broadcaster other than `ARTIST`. |
 | `contracts/src/ArchiveRenderer.sol` | 496 | low | View-only on-chain SVG renderer (assembly). Can't move value; worth checking it can't revert or run out of gas for any seed 1–512 / file count. |
 | `contracts/src/ArchiveBoard.sol` | 26 | low | **New (Dec 1): the public notice board** (listings, bids, replies, published redeem keys). One function that emits a log after checking the number is in the series, the kind and the size. No value, no storage, no owner. Worth confirming it can't hold or block anything. |
 | `mint/app.js`, `mint/tacit-lite.js`, `mint/pool-records.js`, `mint/chain.js`, `mint/config.js` | ~2,100 (JS) | optional; **sale and board code recommended** | Not in the public repository (shared on request). The mint page: wallet connection, Tacit sign-in (the signature *is* the user's Tacit key), proof requests, the zap transaction, the redeem, and **(new, Dec 1) the private sale by link**: offer/countersign/settle over Tacit's OP_OTC, the buyer's payment (wrap), per-sale key derivation, the redeem-key handover and its encrypted storage/backup, witnesses rebuilt from chain logs and checked against the pool's root; and **the board**: reading and checking posts, listing, replies, standing bids (Tacit's OP_BID: presigned by the buyer, filled by the holder), publishing a piece's redeem key. Wallet-side code that moves value; worth a look for key handling and what each side checks before paying or filling. |
@@ -90,7 +101,8 @@ Solady; forge-std. `ShieldedEditionFactory.sol` and the `art/` folder aren't use
 4. A minted piece's backing can be redeemed by note + position key after the hold, and by nobody else; no path lets the
    artist, the sale or the token touch it.
 5. A hook can't be made to revert a mint that should succeed (e.g. through the token or sale), except as documented.
-6. The draw can't be chosen or predicted by the buyer (see the known limits), and every number is drawn once.
+6. The draw can't be chosen or predicted by the buyer (a block builder can steer it: see the known limits), and every
+   number is drawn once.
 7. Waves: no ticket is sold past `waveCap`; the cap can't drop below what's sold.
 8. Sale ETH only ever goes to `payout`.
 9. The deploy script never links a wrong token, never mixes settings across a resumed run, and every transaction fits
@@ -110,11 +122,15 @@ Solady; forge-std. `ShieldedEditionFactory.sol` and the `art/` folder aren't use
 - **`tx.origin` gate.** A contract the ticket holder calls while their drawn piece is unminted could submit a settle
   that mints it to someone else (who must put up the backing). The loss is the ticket; the page tells holders to mint
   promptly.
-- **Randomness** comes from the next block's hash: a block proposer could bias it. The hash is read from the EVM for 256
+- **Randomness** comes from the next block's hash. The builder of that block can steer it, not just bias it: it controls
+  the block's contents, so it can make any remaining number come up for a ticket, at almost no cost (the third-round
+  internal review showed this). Funds are never at stake, only which piece a ticket gets; the series accepts that
+  rather than use a VRF, and the page says only that the buyer can't know or choose the number. The hash is read from the EVM for 256
   blocks, then from EIP-2935's history contract for 8191 (~27 h), so a late draw gets the same number. A ticket nobody
   draws for longer gets a fixed fallback number (known in advance, never a fresh roll): its holder can at most prefer
-  that one known number by keeping everyone from drawing for 27 hours, which every purchase, every new wave and the
-  artist's `draw` call prevent.
+  that one known number by keeping everyone from drawing for 27 hours. Purchases and new waves draw what's pending, but
+  once a wave is full or the sale is closed nothing does, so the artist (or anyone) calls `draw` after each wave sells
+  out and on closing (`LAUNCH.md`). A lapsed ticket's fallback also changes the numbers left for later pending tickets.
 - **Relay dependence.** Mints need Tacit's relay to prove `wrapcdpmint` (it does today) within its daily budget; top-ups
   are refused by the relay for non-cBTC collateral, so pieces can't be backed later.
 - **Privacy.** Mints and redeems are public (a 1-of-1 is a "crowd of one"); ownership and transfers are private.
@@ -178,11 +194,31 @@ tests.
    to the owner).
 8. **Info: ETH sent by the router outside a swap-back was booked nowhere** → refused.
 
+An internal review (our own fused method, December 1, of commit `1132df4`: 12 blind specialists, adversarial
+verification with throwaway PoCs against the real pool, then a synthesis against this brief) found nothing critical,
+high or medium: 9 low and 4 info. Fixed (item 5 above): the sale's open check (N2), the deploy's `DESCRIPTION` check
+(N3), the launch check (N5), the `ARTIST` check (N6), the randomness and late-fallback wording, and the README's stale
+defaults (N10). Not changed, for now:
+- **N1, low:** after launch, adding liquidity through the router is a taxed sell that can run the swap-back partway
+  through the add, so the LP gets slightly less liquidity than the router computed (roughly the batch's share of the
+  pool). LPs can add in a block with nothing pending, or be exempted.
+- **N4, low:** the deploy writes its manifest during simulation, keyed by chain id; a partial broadcast lists every
+  piece. The open check (N2) covers a partial series on-chain; `LAUNCH.md` has the real deploy run in a fresh shell.
+- **N7, low:** `tokenURI()` needs up to ~28M gas for a grown piece, over EIP-7825's per-transaction cap, so it's for
+  off-chain reads (`eth_call`) only; an on-chain caller can't read a piece past ~63 files.
+- **N8, low (page):** enough board spam would slow the page's board to a crawl (it checks every post); private sales are
+  unaffected.
+- **N9, low:** the deploy's numeric settings have no unit or range checks (today's values are correct).
+- **N11, info:** anyone can deploy a look-alike piece through the shared factory; the canonical lookup is
+  `ArchiveSale.pieceOf` / `archiveOf(ARTIST, seed)`, which the page uses.
+- **N12, info:** the script's CREATE2 deploys can be front-run, to waste gas only.
+- **N13, info:** no invariant tests or recorded static-analysis run yet.
+
 ## Tests
 
 ```
 cd contracts
-forge test                                                   # 115 pass (local)
+forge test                                                   # 117 pass (local)
 RENDERER_PARITY_ALL=true forge test --match-path test/ArchiveRenderer.t.sol   # renderer = JS art for all 512 seeds
 MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'          # 17 pass on a mainnet fork (block 26,529,800)
 ```

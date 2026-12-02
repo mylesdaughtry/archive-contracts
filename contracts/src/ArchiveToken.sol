@@ -23,6 +23,7 @@ interface IUniswapV2FactoryLike {
 
 interface IUniswapV2PairLike {
     function mint(address to) external returns (uint256 liquidity);
+    function totalSupply() external view returns (uint256);
 }
 
 interface IWETHLike {
@@ -68,6 +69,7 @@ contract ArchiveToken is ERC20 {
     error NothingToClaim();
     error EthTransferFailed();
     error ZeroAddress();
+    error NotSeeded();
 
     event Rewarded(address indexed minter, uint256 shares, uint256 amount, uint256 reserve);
     event Launched(uint256 at);
@@ -391,11 +393,13 @@ contract ArchiveToken is ERC20 {
         liquidity = IUniswapV2PairLike(PAIR).mint(msg.sender);
     }
 
-    /// @notice Open trading. Once; the tax schedule counts from now.
+    /// @notice Open trading. Once, and only after the first liquidity is in (seedLiquidity, which works only before
+    ///         launch); the tax schedule counts from now.
     function launch() external {
         if (msg.sender != owner) revert NotOwner();
         if (launchedAt != 0) revert AlreadyLaunched();
         if (PAIR == address(0)) revert BadConfig();
+        if (!_seeded()) revert NotSeeded();
         launchedAt = block.timestamp;
         emit Launched(block.timestamp);
     }
@@ -406,6 +410,17 @@ contract ArchiveToken is ERC20 {
         if (account == PAIR || account == address(0)) revert BadConfig();
         taxExempt[account] = exempt;
         emit TaxExemptSet(account, exempt);
+    }
+
+    /// @dev The pool holds ARCHV and has minted LP tokens. (A stand-in pair without totalSupply, as in unit tests, is
+    ///      judged by the ARCHV alone; Uniswap V2 pairs always have it.)
+    function _seeded() internal view returns (bool) {
+        if (balanceOf(PAIR) == 0) return false;
+        try IUniswapV2PairLike(PAIR).totalSupply() returns (uint256 lp) {
+            return lp != 0;
+        } catch {
+            return true;
+        }
     }
 
     /// @notice Give up the owner's powers for good. Only after launch, so trading can't be left unopened.

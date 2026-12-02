@@ -125,6 +125,35 @@ contract ArchiveSaleTest is LiquidityHarness {
         sale.buy{value: 0}(1);
     }
 
+    /// Internal review (1132df4), N2: the sale opens only with a price and every piece deployed, so no ticket can be sold
+    /// for free or draw a number with no piece; and the price can't drop to 0 while it's open.
+    function test_the_sale_opens_only_when_ready() public {
+        address artist2 = makeAddr("second artist");
+        ArchiveSale s2 = new ArchiveSale(address(factory), artist2, 3);
+        uint32[] memory two = new uint32[](2);
+        (two[0], two[1]) = (1, 2);
+        vm.prank(artist2);
+        factory.createSeries(_config(1, poolId, 0, address(s2)), two, NAME, DESCRIPTION); // N° 003 not deployed yet
+        vm.startPrank(artist2);
+        vm.expectRevert(ArchiveSale.NotReady.selector);
+        s2.setOpen(true); // no price
+        s2.setPrice(PRICE);
+        vm.expectRevert(ArchiveSale.NotReady.selector);
+        s2.setOpen(true); // N° 003 missing
+        uint32[] memory three = new uint32[](1);
+        three[0] = 3;
+        factory.createSeries(_config(1, poolId, 0, address(s2)), three, NAME, DESCRIPTION);
+        s2.setOpen(true);
+        assertTrue(s2.open() && s2.complete());
+        vm.expectRevert(ArchiveSale.NotReady.selector);
+        s2.setPrice(0); // not while open
+        s2.setOpen(false);
+        s2.setPrice(0); // closed: fine
+        vm.expectRevert(ArchiveSale.NotReady.selector);
+        s2.setOpen(true);
+        vm.stopPrank();
+    }
+
     function test_only_the_artist_runs_the_sale() public {
         vm.startPrank(other, other);
         vm.expectRevert(ArchiveSale.NotArtist.selector);

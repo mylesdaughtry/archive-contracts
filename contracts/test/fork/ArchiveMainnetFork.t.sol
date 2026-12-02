@@ -638,6 +638,8 @@ contract ArchiveMainnetForkTest is Test {
         token.approve(address(router), type(uint256).max);
         vm.expectRevert(); // UniswapV2Library: INSUFFICIENT_LIQUIDITY
         router.addLiquidityETH{value: 10 ether}(address(token), 10_000_000 ether, 0, 0, artist, block.timestamp);
+        vm.expectRevert(ArchiveToken.NotSeeded.selector); // and launching first would switch seedLiquidity off: refused
+        token.launch();
         uint256 lp = token.seedLiquidity{value: 10 ether}(10_000_000 ether);
         vm.stopPrank();
         assertGt(lp, 0);

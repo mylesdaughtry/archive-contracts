@@ -106,6 +106,19 @@
   },
   {
     "type": "function",
+    "name": "complete",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "draw",
     "inputs": [
       {
@@ -763,6 +776,11 @@
   {
     "type": "error",
     "name": "NotPiece",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "NotReady",
     "inputs": []
   },
   {

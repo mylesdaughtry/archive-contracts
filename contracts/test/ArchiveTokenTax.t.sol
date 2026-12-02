@@ -285,6 +285,16 @@ contract ArchiveTokenTaxTest is Test {
         token.setTaxExempt(alice, true);
     }
 
+    /// Internal review (1132df4), N5: launch waits for the first liquidity, so it can't switch off seedLiquidity on an
+    /// empty pool.
+    function test_launch_waits_for_the_first_liquidity() public {
+        vm.prank(artist);
+        vm.expectRevert(ArchiveToken.NotSeeded.selector);
+        token.launch();
+        _seedAndLaunch();
+        assertGt(token.launchedAt(), 0);
+    }
+
     function test_without_a_router_there_is_no_pool_and_no_tax() public {
         ArchiveToken plain = new ArchiveToken("A", "A", address(this), artist, team, address(0), PER_MIN, MIN, 2_500);
         assertEq(plain.PAIR(), address(0));

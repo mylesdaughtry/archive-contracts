@@ -20,7 +20,8 @@ interface IArchiveTokenReward {
 ///         1. **Buy.** A collector pays `price` per ticket from their own wallet (not a contract: the mint is checked
 ///            against `tx.origin`, which a contract wallet never is). The ETH is the artist's (`withdraw`).
 ///         2. **Draw.** Once the block after the purchase exists, its hash picks a random number that hasn't been
-///            drawn yet. Nobody knows it when buying, the buyer included, so nobody can choose. Tickets are drawn
+///            drawn yet. The buyer can't know or choose it when buying (the builder of that block could steer it: see
+///            AUDIT.md, known limits). Tickets are drawn
 ///            strictly in purchase order; anyone can call `draw`, every `buy` draws older pending tickets first, and
 ///            so does the artist's `setWaveCap`.
 ///         3. **Mint.** The ticket holder mints that piece through Tacit. A Tacit mint names its piece before it is
@@ -54,6 +55,7 @@ contract ArchiveSale {
     error BadToken();
     error NotAWallet();
     error HistoryUnavailable();
+    error NotReady();
 
     event Bought(uint256 indexed ticket, address indexed holder, uint256 price);
     event Drawn(uint256 indexed ticket, uint32 indexed seed, address indexed holder);
@@ -104,6 +106,8 @@ contract ArchiveSale {
     /// @notice Pieces minted so far, and which.
     uint256 public mintedCount;
     mapping(uint32 seed => bool) public mintedSeed;
+    /// @notice Every piece N° 001–SIZE exists (checked once, the first time the sale opens).
+    bool public complete;
     /// @notice A ticket's holder's pending offer of it (transferTicket), taken with acceptTicket (0 = none).
     mapping(uint256 ticket => address) public offeredTo;
 
@@ -214,7 +218,9 @@ contract ArchiveSale {
         emit TokenLinked(t);
     }
 
+    /// @notice The ticket price in wei. Never 0 while the sale is open (bots would take every ticket for free).
     function setPrice(uint256 p) external onlyArtist {
+        if (p == 0 && open) revert NotReady();
         price = p;
         emit PriceSet(p);
     }
@@ -228,7 +234,19 @@ contract ArchiveSale {
         _drawReady(64);
     }
 
+    /// @notice Open or close the sale. It opens only with a price set and every piece deployed: a ticket must never draw a
+    ///         number that has no piece yet (nor can a missing seed be deployed later with other settings once a ticket
+    ///         could draw it).
     function setOpen(bool o) external onlyArtist {
+        if (o) {
+            if (price == 0) revert NotReady();
+            if (!complete) {
+                for (uint32 seed = 1; seed <= SIZE; ++seed) {
+                    if (FACTORY.archiveOf(ARTIST, seed) == address(0)) revert NotReady();
+                }
+                complete = true;
+            }
+        }
         open = o;
         emit OpenSet(o);
     }
