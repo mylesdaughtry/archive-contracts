@@ -587,6 +587,42 @@ contract ArchiveMainnetForkTest is Test {
         assertEq(token.balanceOf(buyer) - bal, quoted - quoted * 400 / 10_000, "4% from a day on");
     }
 
+    /// ARCHV on Tacit (allowed, untaxed; decided December 1): anyone can register it as a Tacit asset, open an
+    /// ARCHV/cETH pool on the live public AMM and trade it (or trade privately with proofs). ARCHV's tax covers only its
+    /// own Uniswap V2 pool, so Tacit trades pay none, and Tacit's fee-on-transfer guard accepts every deposit.
+    function test_fork_archv_lists_and_trades_on_tacit_untaxed() public onlyFork {
+        address holder = makeAddr("archv holder");
+        address trader2 = makeAddr("archv trader");
+        ArchiveToken token = new ArchiveToken(
+            "Archive", "ARCHV", address(this), holder, holder, 0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D, 10_000 ether,
+            9_250_000_000, 2_500
+        );
+        token.reward(holder, 9_250_000_000, 9_250_000); // 10M, plus the 2.5M reserve (holder is RESERVE here)
+        bytes32 archv = POOL.registerWrappedAuto(address(token), bytes32(0)); // permissionless
+        uint256 supply = token.totalSupply();
+
+        vm.deal(holder, 10 ether);
+        vm.startPrank(holder, holder);
+        token.approve(address(AMM), 1_000_000 ether);
+        AMM.createPairAndAddLiquidityPublic{value: 1 ether}(CETH, archv, FEE, 1 ether, 1_000_000 ether, 0, 0, holder);
+        vm.stopPrank();
+        assertEq(token.balanceOf(address(POOL)), 1_000_000 ether, "the full amount reached Tacit: no tax, guard passed");
+
+        vm.deal(trader2, 1 ether);
+        vm.startPrank(trader2, trader2);
+        uint256 got = AMM.swapPublic{value: 0.1 ether}(CETH, archv, FEE, 0.1 ether, 0, 0, trader2);
+        assertGt(got, 0);
+        assertEq(token.balanceOf(trader2), got, "bought on Tacit, untaxed");
+        uint256 half = got / 2 / 1e10 * 1e10; // Tacit holds ARCHV at 8 decimals
+        token.approve(address(AMM), half);
+        uint256 ethBack = AMM.swapPublic(archv, CETH, FEE, half, 0, 0, trader2);
+        vm.stopPrank();
+        assertGt(ethBack, 0, "sold on Tacit");
+        assertEq(token.totalSupply(), supply, "nothing burned: Tacit trades pay no ARCHV tax");
+        assertEq(token.balanceOf(address(token)), 0);
+        assertEq(token.launchedAt(), 0, "and it works before the V2 launch too");
+    }
+
     /// Deploys the whole 512-piece series in chunks at the fork block and prices it at that block's base fee.
     /// Mainnet caps a transaction at 2^24 gas (EIP-7825) and forge sends each with its estimate padded ~1.46× the gas
     /// used (measured), so a chunk must use at most ~11.2M gas: 5 pieces (script/DeployArchive.s.sol does the same).

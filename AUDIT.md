@@ -83,7 +83,9 @@ Solady; forge-std. `ShieldedEditionFactory.sol` and the `art/` folder aren't use
   elsewhere (Uniswap v3/v4, before or after launch) would trade untaxed. Removing liquidity from the pair is taxed as a
   buy unless the owner exempts the remover. The swap-back sells with no minimum output (sandwichable), which is why its
   batches are small. Holder ETH that a contract can't claim stays in the token. The owner can exempt any address but
-  the pool. A Uniswap v4 hook taking the tax in ETH (as the artist's QuoPull does, after its audit flagged transfer
+  the pool. **ARCHV on Tacit is allowed, untaxed** (decided December 1): anyone can register it in Tacit's pool
+  (`registerWrappedAuto`), open a Tacit pool for it and trade it there, publicly or privately, with no ARCHV tax; a
+  fork test confirms it, including before launch. A Uniswap v4 hook taking the tax in ETH (as the artist's QuoPull does, after its audit flagged transfer
   taxes on v4) was considered; the V2 transfer tax was kept (decided December 1) for its simplicity and V2 support.
 
 ## Already reviewed
@@ -118,7 +120,7 @@ couldn't clone) found no way to steal, lose or freeze backing, and confirmed wit
 cd contracts
 forge test                                                   # 98 pass (local)
 RENDERER_PARITY_ALL=true forge test --match-path test/ArchiveRenderer.t.sol   # renderer = JS art for all 512 seeds
-MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'          # 15 pass on a mainnet fork (block 26,529,800)
+MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'          # 16 pass on a mainnet fork (block 26,529,800)
 ```
 
 - Local tests deploy Tacit's real `ConfidentialPool` and public AMM source; the SP1 verifier is the only stand-in.

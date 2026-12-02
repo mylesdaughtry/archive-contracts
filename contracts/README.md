@@ -83,7 +83,8 @@ later sells, in batches of at most 0.2% of supply once 0.01% has built up (`_swa
 sell). Holders' ETH is shared pro rata over every balance except the pool's and the contract's, earned from when tokens
 arrive, and taken with `claim()`; anyone can add ETH for holders with `distribute()`, and `payTeam()` sends the team's.
 The owner can only launch (once), exempt addresses from the tax (never the pool; e.g. a community liquidity pot), and
-renounce after launch; rates, split and pool are fixed in code. There is no pause. The minter is the ticket holder, whom the sale already makes public, so the token adds
+renounce after launch; rates, split and pool are fixed in code. There is no pause. ARCHV can also be listed and traded
+on Tacit (anyone can register it and open a pool there); those trades pay no ARCHV tax, by decision (December 1). The minter is the ticket holder, whom the sale already makes public, so the token adds
 no privacy leak; later owners of the piece get nothing from it.
 
 ## Files
@@ -133,9 +134,9 @@ lib/tacit       github.com/z0r0z/tacit          @ 71237ffffe             the con
 solc 0.8.36 (forge downloads it on the first build).
 
 ```
-forge test                                                   # 98 pass; 15 fork + 16 full-parity tests skip
+forge test                                                   # 98 pass; 16 fork + 16 full-parity tests skip
 RENDERER_PARITY_ALL=true forge test --match-path test/ArchiveRenderer.t.sol                       # 21 pass, ~3 min
-MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*' -vv   # 15 pass
+MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*' -vv   # 16 pass
 ```
 
 The fork is pinned to block 26,529,800 (`FORK_BLOCK` overrides it), so the RPC must serve historical state.
