@@ -77,6 +77,24 @@ contract ReceiptProofTest is Test {
         }
     }
 
+    /// The fixtures walk every shape a receipts-trie proof can take (the fifth review found extension nodes, odd paths
+    /// and three-byte keys untested): a regenerated set that loses one fails here.
+    function test_the_fixtures_cover_every_trie_shape() public view {
+        bool extEven; bool extOdd; bool leafOdd; bool leafEven; bool key3;
+        for (uint256 i; i < n; ++i) {
+            string[] memory sh = vm.parseJsonStringArray(json, _s(i, "shapes"));
+            for (uint256 k; k < sh.length; ++k) {
+                bytes32 h = keccak256(bytes(sh[k]));
+                if (h == keccak256("extension-even")) extEven = true;
+                if (h == keccak256("extension-odd")) extOdd = true;
+                if (h == keccak256("leaf-odd")) leafOdd = true;
+                if (h == keccak256("leaf-even")) leafEven = true;
+            }
+            if (vm.parseJsonUint(json, _s(i, "keyBytes")) == 3) key3 = true;
+        }
+        assertTrue(extEven && extOdd && leafOdd && leafEven && key3, "a trie shape is missing from the fixtures");
+    }
+
     function test_real_logs_are_found_and_lookalikes_are_not() public view {
         uint256 checked;
         for (uint256 i; i < n; ++i) {

@@ -17,34 +17,41 @@ The code under review is the latest commit on `main` of
 `AUDIT-SHA256.txt` instead: the SHA-256 of every in-scope file). Tacit is at commit `71237ff`. Dependencies are copied
 into `contracts/lib/` (no submodules), so a plain `git clone` builds and tests.
 
-## This round: the ticket market (new)
+## This round: the ticket market, after its first review
 
-The last outside review (the fourth; IMD, December 1) was of commit `7fae358`; its fixes are in `1b23edc`, which is what
-mainnet runs. This round adds one new contract, its proof library and its deploy script. Nothing else in `src/`
-changed. **The code for this round is on the `ticket-market` branch.**
+The fourth outside review (IMD, December 1) was of commit `7fae358`; its fixes are in `1b23edc`, which is what mainnet
+runs. The fifth (IMD, December 2 to 3) was the ticket market's first, of commit `b270a1f`: 2 medium, 3 low and 2 info,
+all fixed in this round (see "Fifth review" under "Already reviewed"). Nothing else in `src/` changed, and
+`ReceiptProof.sol` didn't change either. **The code for this round is on the `ticket-market` branch.**
 
-1. **`ArchiveTicketMarket.sol` and `ReceiptProof.sol`: new (Dec 2), never reviewed outside. The main focus.**
+1. **`ArchiveTicketMarket.sol` (changed since the fifth review) and `ReceiptProof.sol`. The main focus.**
    `ArchiveSale` (immutable, deployed) moves a ticket only by `transferTicket` (the holder offers it) and `acceptTicket`
    (the receiver takes it, from its own transaction), so no contract can hold a ticket in escrow. The market escrows
    the buyer's ETH instead:
-   - **List and buy.** `list` (the holder, an unminted ticket, up to 30 days), `unlist`, `buy` (the exact price, from a
-     wallet; the seller must still hold it, unminted, with no offer to anyone but this buyer). One open deal per ticket.
-   - **The seller is paid** by `release` (the buyer holds the ticket now) or `releaseWithProof`: a receipt proof of
-     `ArchiveSale`'s own `TicketTransferred(ticket, seller, buyer)` log, in a block at or after the purchase block. The
-     header is checked with Solady's `BlockHashLib` (BLOCKHASH for 256 blocks, then EIP-2935's history for 8191); the
-     receipt comes out of the header's receipts trie by a Merkle-Patricia proof (`ReceiptProof.get`), and the log is
-     matched exactly (`ReceiptProof.hasLog`).
+   - **List and buy.** `list` (the holder, an unminted ticket, up to 30 days; not while a deal of theirs for that ticket
+     is open), `unlist`, `buy` (the exact price, from a wallet; the seller must still hold it, unminted, with no offer to
+     anyone but this buyer). A deal is keyed by (ticket, seller): one open deal per seller per ticket, so a deal that
+     can't close blocks only its own seller from listing that ticket again.
+   - **The seller is paid within the payment window**, `PAY_BLOCKS` (21,600 blocks, ~3 days) after the purchase:
+     `release` (the buyer holds the ticket now) or `releaseWithProof`: a receipt proof of `ArchiveSale`'s own
+     `TicketTransferred(ticket, seller, buyer)` log, in a block from the purchase block to the end of the window, and
+     never while the seller holds the ticket again. The header is checked with Solady's `BlockHashLib` (BLOCKHASH for 256
+     blocks, then EIP-2935's history for 8191); the receipt comes out of the header's receipts trie by a
+     Merkle-Patricia proof (`ReceiptProof.get`), and the log is matched exactly (`ReceiptProof.hasLog`).
    - **The buyer is refunded** by `refund` (more than 7,200 blocks after the purchase, the seller still holds the ticket,
      and has no offer of it to the buyer standing unless it's minted), `refundWithProof` (a receipt proof of
-     `TicketTransferred(ticket, seller, X)` with X not the buyer, at or after the purchase block, while the buyer doesn't
-     hold it), or the seller's `cancel` (the seller still holds it, with no offer to the buyer standing unless minted).
+     `TicketTransferred(ticket, seller, X)` with X not the buyer, in a block strictly after the purchase block, while the
+     buyer doesn't hold it and no offer to the buyer is standing unless it's minted), or the seller's `cancel` (the
+     seller still holds it, with no offer to the buyer standing unless minted).
    - **The design rule: a refund never rests on a missing proof.** Whoever accepts a ticket writes that transaction's
      receipt, and an EIP-7702 account can log enough in it that no transaction can carry the proof (EIP-7825's 2^24 gas
      cap, EIP-7623's calldata floor). So each proof only pays the party the transfer works against, and making a
-     receipt unprovable only blocks the other side's proof: the ETH stays locked, and neither side gets it.
+     receipt unprovable only blocks the other side's proof: the ETH stays locked, and neither side gets it. A seller
+     who hides a transfer elsewhere that way can still be paid for a delivery inside the payment window, never later.
    - No owner, no fee, no pause, no upgrade. Payouts use Solady's `forceSafeTransferETH`.
-2. **`DeployTicketMarket.s.sol`:** deploys it against `deployments/archive-1.json`'s sale (or `SALE`) after checking
-   that address is an `ArchiveSale` with ticket transfers.
+2. **`DeployTicketMarket.s.sol`:** deploys it against `SALE` if that's set, else the sale in
+   `deployments/archive-<chain id>.json` (read only when `SALE` isn't set), after checking that address is an
+   `ArchiveSale` with ticket transfers.
 3. **The fourth review's fixes (`1b23edc`, already deployed).** Please confirm each is closed:
    - **`ArchiveSale.setOpen(true)`** also requires every piece to ask this sale (`SALE()`) and to share N° 001's
      minimum, backing pool, hold, redeem window, minter and supply (`_settingsOf`), so a piece the artist made another
@@ -64,17 +71,24 @@ refund, get paid while keeping the ticket, or make `ReceiptProof` accept a value
 **Already decided and accepted for the market** (please don't re-report, but do say if one is worse than described):
 - **Freezes with no gain.** A buyer who accepts the ticket and hides it behind an unprovable receipt, or a seller who
   sends it elsewhere behind one, leaves the ETH in the market for good. The party who unlocks it (the seller can't
-  `cancel` once the ticket has left; the buyer could hand the ticket back) could demand a side payment.
+  `cancel` once the ticket has left; the buyer could hand the ticket back) could demand a side payment. A seller's
+  hold on the deal ends with the payment window: a delivery after it earns nothing, by `release` or by proof.
+- **A delivery after the payment window locks the ETH for good** (the buyer keeps the ticket; neither side gets the
+  ETH). The page never sends that late: a seller can send only until 600 blocks before the refund opens, a day after
+  the purchase, and the window runs three days.
 - **Proofs have a window of ~27 hours** after the transfer (8191 blocks). The mint page builds and submits them.
 - **Process rules the mint page enforces, not the contract:** the seller offers the ticket only to the buyer's own
   address (a transfer to any other wallet, even one the buyer names, lets the buyer take the ETH back); not before the
   purchase (an offer made first is the buyer's to take); and not within 600 blocks of the refund opening (an offer
-  landing after a refund is the buyer's to accept). The page rechecks the deal and the time right before sending.
-- **`release` is path-blind:** it pays the seller whenever the buyer holds the ticket, however it got there.
-- **Small things:** a listing comes back to life if its ticket returns to the old seller; a frozen deal stops that
-  ticket being listed here again; a seller can make a buyer's `refund` call revert by offering just before it and
-  withdrawing just after (the buyer can accept instead); a `TicketTransferred(seller, buyer)` earlier in the purchase
-  block counts (only if the buyer handed the ticket back and bought it in that block).
+  landing after a refund is the buyer's to accept). The page rechecks the deal and the time right before sending, and
+  shows the seller the deadline to collect.
+- **`release` is path-blind:** inside the payment window it pays the seller whenever the buyer holds the ticket, however
+  it got there.
+- **Small things:** a listing comes back to life if its ticket returns to the old seller; a frozen deal stops only its
+  own seller listing that ticket here again; a seller can make a buyer's `refund` call revert by offering just before
+  it and withdrawing just after (the buyer can accept instead); for `releaseWithProof`, a
+  `TicketTransferred(seller, buyer)` earlier in the purchase block counts (only if the buyer handed the ticket back and
+  bought it in that block); `refundWithProof` counts only blocks after the purchase's.
 
 **Already decided and accepted for the rest** (unchanged from the last round): ARCHV trades
 untaxed anywhere other than its own V2 pair, including on Tacit (by decision) and on Uniswap v3/v4; removing V2
@@ -86,9 +100,9 @@ addresses; ETH queued for holders waits while less than 1 ARCHV can earn it. See
 
 | File | Code lines | Priority | What it does |
 |---|---|---|---|
-| `contracts/src/ArchiveTicketMarket.sol` | 167 | **high (this round)** | **New: the ticket market.** Listings, purchases (ETH escrowed), `release` / `releaseWithProof` to the seller, `refund` / `refundWithProof` / `cancel` to the buyer. Reads `ArchiveSale.ticket` and `offeredTo`; holds ETH only for open deals. |
+| `contracts/src/ArchiveTicketMarket.sol` | 177 | **high (this round)** | **New: the ticket market** (changed since the fifth review). Listings, purchases (ETH escrowed), `release` / `releaseWithProof` to the seller, `refund` / `refundWithProof` / `cancel` to the buyer. Reads `ArchiveSale.ticket` and `offeredTo`; holds ETH only for open deals. |
 | `contracts/src/ReceiptProof.sol` | 170 | **high (this round)** | **New:** strict RLP reading, a Merkle-Patricia proof walk (32-byte references only), and a receipt's log search (status, typed receipts, exact topics, or all but a differing last). Tested on real mainnet receipts of every type. |
-| `contracts/script/DeployTicketMarket.s.sol` | 24 | low | **New:** deploys the market for the deployed sale. |
+| `contracts/script/DeployTicketMarket.s.sol` | 28 | low | **New:** deploys the market for the deployed sale. |
 | `contracts/src/ShieldedEdition.sol` | 139 | **high** | Base CDP controller: supply cap, collateral check, mint/close/liquidate/top-up hooks (`onlyPool`), redeem window, `tx.origin` minter gate. |
 | `contracts/src/ArchiveEdition.sol` | 212 | **high** | One piece: LP-share collateral, fee-index snapshot at mint, growth/files/backing views, `MIN_HOLD` before redeem, the sale hooks in `_afterMint`, live `tokenURI()`. |
 | `contracts/src/ArchiveSale.sol` | 270 | **high** | Tickets at a price (wallets only), the draw (lazy Fisher–Yates on the next block's hash, read from EIP-2935's history for 8191 blocks, then a fixed fallback), waves (`waveCap`), two-step ticket handover (`transferTicket` offers, `acceptTicket` takes, from the receiver's own transaction), `mayMint` / `onPieceMinted` for pieces, artist controls (opening only once priced and every piece is this sale's, with the same settings), `withdraw`. |
@@ -288,12 +302,37 @@ Two internal reviews of the ticket market (December 2, independent reviewers wit
 5. **Medium/low: process mistakes** (offering to another wallet, offering late, offering before the purchase) → the
    page's rules above, documented. **Gas:** `ReceiptProof.str` copies with `mcopy` (a byte loop cost ~285 gas a byte).
 
+**Fifth review** (IMD, December 2 to 3, of commit `b270a1f`: the ticket market's first outside review; three reviewers
+and a judge). It found 2 medium, 3 low and 2 info, and nothing critical or high. All are fixed. The reviewers' proofs,
+adapted to the fixed contract, are in `test/audit5/` and pass (each now shows the attack refused); the rest are tests in
+`ArchiveTicketMarket.t.sol` and `ReceiptProof.t.sol`.
+1. **Medium: `releaseWithProof` paid a seller who held the ticket again.** A seller who delivered, got the ticket back
+   and still held it could be paid by proof of the first delivery → refused while the seller holds it (`WithSeller`).
+2. **Medium (info for the judge): the seller kept an open-ended option on the deal.** A seller who parked the ticket
+   elsewhere behind an unprovable receipt could deliver whenever it suited them, months later, at the old price
+   (`release` was path-blind and had no end) → the payment window: `release` and `releaseWithProof` pay only for a
+   delivery within `PAY_BLOCKS` (~3 days) of the purchase.
+3. **Low: a transfer earlier in the purchase block counted for a refund by proof** (it may have come before the
+   purchase) → `refundWithProof` needs a block strictly after the purchase's.
+4. **Low: `refundWithProof` ignored a standing offer to the buyer,** unlike `refund` and `cancel`: after a stray
+   transfer, the buyer could take the refund and then accept the ticket → refused while that offer stands
+   (`OfferedToBuyer`).
+5. **Low: a dead deal blocked the ticket for every later holder.** A 1-wei self-deal, an ordinary transfer and 8191
+   blocks left a deal nobody could close, and `list` refused that ticket for good → deals are keyed by (ticket, seller),
+   so it blocks only that seller.
+6. **Info: `SALE=0x…` didn't work without the deployments file** (the default was read first) → read only when `SALE`
+   isn't set.
+7. **Info: the proof fixtures didn't cover every trie shape** → they now include branch, even and odd leaf and even and
+   odd extension nodes, and one-, two- and three-byte keys (blocks of 2 to 40, 129 to 144 and 257+ transactions), and a
+   test checks the coverage.
+
 ## Tests
 
 ```
 cd contracts
 forge test                                                   # all local tests
-forge test --match-path 'test/{ReceiptProof,ArchiveTicketMarket}.t.sol'      # this round: 32 pass
+forge test --match-path 'test/{ReceiptProof,ArchiveTicketMarket}.t.sol'      # this round: 37 pass
+forge test --match-path 'test/audit5/*'                                       # the fifth review's proofs: 5 pass
 RENDERER_PARITY_ALL=true forge test --match-path test/ArchiveRenderer.t.sol   # renderer = JS art for all 512 seeds
 MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'          # 17 pass on a mainnet fork (block 26,529,800)
 ```
@@ -304,11 +343,12 @@ MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'          # 1
   `tools/` has the generators and execute-only runners.
 - One real Groth16 proof from Tacit's live relay settled through mainnet's real verifier on a fork (November 30).
 - **The ticket market:** `ReceiptProof.t.sol` checks real mainnet proofs (`fixtures/receipt_proofs.json`: receipts of
-  types 0, 2, 3 and 4, one- and two-byte trie keys, each block's header against its real hash) and tampering of every
-  kind. `ArchiveTicketMarket.t.sol` runs every path against the real `ArchiveSale`, building receipt proofs from the
-  logs it really emits. The mint page's flow (list, buy, send, accept, collect, a moved-on ticket paid by proof, a
-  refund, a diverted ticket refunded by proof, calling off) also ran end to end on a local mainnet fork with real
-  block headers and receipts. `tools/receipt-fixtures.mjs` regenerates the fixtures with the mint page's
+  types 0, 2, 3 and 4, one-, two- and three-byte trie keys, every node shape, each block's header against its real
+  hash) and tampering of every kind. `ArchiveTicketMarket.t.sol` runs every path against the real `ArchiveSale`,
+  building receipt proofs from the logs it really emits. The mint page's flow (list, buy, send, accept, collect, a
+  moved-on ticket paid by proof, a refund, a diverted ticket refunded by proof, calling off, too late to send, a
+  delivery after the payment window) also ran end to end on a local mainnet fork with real block headers and receipts,
+  after the fifth review's fixes. `tools/receipt-fixtures.mjs` regenerates the fixtures with the mint page's
   `receipt-proof.js` (not in this repository; shared on request).
 
 ## Build

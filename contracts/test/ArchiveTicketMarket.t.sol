@@ -28,9 +28,9 @@ contract Greedy {
     }
 
     receive() external payable {
-        try m.release(t) {} catch {}
+        try m.release(t, address(this)) {} catch {}
         try m.cancel(t) {} catch {}
-        try m.refund(t) {} catch {}
+        try m.refund(t, address(this)) {} catch {}
     }
 }
 
@@ -168,7 +168,7 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
 
     function _releaseWith(uint256 t, Proof memory p) internal {
         vm.prank(stranger);
-        market.releaseWithProof(t, p.blockNumber, p.header, p.key, p.nodes);
+        market.releaseWithProof(t, seller, p.blockNumber, p.header, p.key, p.nodes);
     }
 
     /// A TicketTransferred log as the sale would write it.
@@ -195,24 +195,23 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         assertEq(address(market).balance, ASK, "the ETH waits here");
         (s,,) = market.asks(t);
         assertEq(s, address(0), "the listing closes");
-        (address b, uint64 openedAt, address s2, uint128 p2) = market.deals(t);
+        (address b, uint64 openedAt, uint128 p2) = market.deals(t, seller);
         assertEq(b, buyer);
-        assertEq(s2, seller);
         assertEq(p2, ASK);
         assertEq(openedAt, vm.getBlockNumber());
         vm.expectRevert(ArchiveTicketMarket.NotDelivered.selector);
-        market.release(t);
+        market.release(t, seller);
         _offer(t, buyer);
         vm.expectRevert(ArchiveTicketMarket.NotDelivered.selector);
-        market.release(t); // offered isn't delivered
+        market.release(t, seller); // offered isn't delivered
         vm.prank(buyer, buyer);
         sale.acceptTicket(t);
         uint256 before = seller.balance;
         vm.prank(stranger);
-        market.release(t); // anyone
+        market.release(t, seller); // anyone
         assertEq(seller.balance, before + ASK);
         assertEq(address(market).balance, 0);
-        (b,,,) = market.deals(t);
+        (b,,) = market.deals(t, seller);
         assertEq(b, address(0));
         (address holder,,,) = sale.ticket(t);
         assertEq(holder, buyer);
@@ -227,7 +226,7 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         _deliver(t);
         _mint(t, buyer); // a minted ticket stays its minter's
         uint256 before = seller.balance;
-        market.release(t);
+        market.release(t, seller);
         assertEq(seller.balance, before + ASK);
     }
 
@@ -330,7 +329,7 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         _moveOn(t); // same block
         vm.roll(vm.getBlockNumber() + 1);
         vm.expectRevert(ArchiveTicketMarket.NotDelivered.selector);
-        market.release(t);
+        market.release(t, seller);
         Proof memory p = _proof(deliveredIn, logs, true);
         uint256 before = seller.balance;
         _releaseWith(t, p);
@@ -380,6 +379,8 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         uint256 t = _bought();
         uint256 n = vm.getBlockNumber();
         vm.roll(n + 2);
+        _deliver(t);
+        _moveOn(t); // away from the seller, so a proof is what decides
         Proof memory p;
         p = _proof(n + 1, _transferLog(address(sale), t, seller, stranger), true);
         vm.expectRevert(ArchiveTicketMarket.NoTransfer.selector);
@@ -414,20 +415,20 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         uint256 t = _bought();
         uint256 opened = vm.getBlockNumber();
         vm.expectRevert(ArchiveTicketMarket.TooSoon.selector);
-        market.refund(t);
+        market.refund(t, seller);
         vm.roll(opened + market.DELIVERY_BLOCKS());
         vm.expectRevert(ArchiveTicketMarket.TooSoon.selector);
-        market.refund(t);
+        market.refund(t, seller);
         vm.roll(opened + market.DELIVERY_BLOCKS() + 1);
         uint256 before = buyer.balance;
         vm.prank(stranger);
-        market.refund(t); // anyone; the ETH goes to the buyer
+        market.refund(t, seller); // anyone; the ETH goes to the buyer
         assertEq(buyer.balance, before + ASK);
         assertEq(address(market).balance, 0);
         (address holder,,,) = sale.ticket(t);
         assertEq(holder, seller, "the seller keeps the ticket");
         vm.expectRevert(ArchiveTicketMarket.NoDeal.selector);
-        market.refund(t);
+        market.refund(t, seller);
     }
 
     function test_no_refund_for_a_ticket_on_offer_to_or_held_by_the_buyer() public {
@@ -435,13 +436,13 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         vm.roll(vm.getBlockNumber() + market.DELIVERY_BLOCKS() + 1);
         _offer(t, buyer);
         vm.expectRevert(ArchiveTicketMarket.OfferedToBuyer.selector);
-        market.refund(t); // accept it instead
+        market.refund(t, seller); // accept it instead
         vm.prank(buyer, buyer);
         sale.acceptTicket(t);
         vm.expectRevert(ArchiveTicketMarket.NotWithSeller.selector);
-        market.refund(t);
+        market.refund(t, seller);
         uint256 before = seller.balance;
-        market.release(t);
+        market.release(t, seller);
         assertEq(seller.balance, before + ASK);
     }
 
@@ -453,15 +454,15 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         _moveOn(t); // say behind a receipt too big to prove: the seller can't show the delivery
         vm.roll(vm.getBlockNumber() + market.DELIVERY_BLOCKS() + 1);
         vm.expectRevert(ArchiveTicketMarket.NotWithSeller.selector);
-        market.refund(t);
+        market.refund(t, seller);
         Proof memory p = _proof(vm.getBlockNumber() - 1, logs, true); // the delivery's own log, shown as "elsewhere"
         vm.prank(buyer);
         vm.expectRevert(ArchiveTicketMarket.NoTransfer.selector);
-        market.refundWithProof(t, p.blockNumber, p.header, p.key, p.nodes);
+        market.refundWithProof(t, seller, p.blockNumber, p.header, p.key, p.nodes);
         // The buyer's own onward move isn't "the seller sent it elsewhere" either.
         p = _proof(vm.getBlockNumber() - 1, _transferLog(address(sale), t, buyer, buyer2), true);
         vm.expectRevert(ArchiveTicketMarket.NoTransfer.selector);
-        market.refundWithProof(t, p.blockNumber, p.header, p.key, p.nodes);
+        market.refundWithProof(t, seller, p.blockNumber, p.header, p.key, p.nodes);
         assertEq(address(market).balance, ASK, "the ETH stays");
         deliveredIn; // (the delivery itself is provable while its block is in the history: see the release tests)
     }
@@ -480,14 +481,14 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         vm.expectRevert(ArchiveTicketMarket.NoTransfer.selector);
         _releaseWith(t, p); // the seller can't use it: it went to someone else
         vm.expectRevert(ArchiveTicketMarket.TooSoon.selector);
-        market.refund(t); // the plain refund waits a day, and then wants the ticket with the seller
+        market.refund(t, seller); // the plain refund waits a day, and then wants the ticket with the seller
         vm.roll(movedIn + market.DELIVERY_BLOCKS() + 2);
         vm.expectRevert(ArchiveTicketMarket.NotWithSeller.selector);
-        market.refund(t);
+        market.refund(t, seller);
         vm.roll(movedIn + 1);
         uint256 before = buyer.balance;
         vm.prank(stranger);
-        market.refundWithProof(t, p.blockNumber, p.header, p.key, p.nodes); // anyone, at once
+        market.refundWithProof(t, seller, p.blockNumber, p.header, p.key, p.nodes); // anyone, at once
         assertEq(buyer.balance, before + ASK);
         assertEq(address(market).balance, 0);
     }
@@ -501,11 +502,11 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         vm.roll(b + 2);
         Proof memory p = _proof(b + 1, _transferLog(address(sale), t, seller, stranger), true);
         vm.expectRevert(ArchiveTicketMarket.BlockBeforeDeal.selector);
-        market.refundWithProof(t, early.blockNumber, early.header, early.key, early.nodes);
+        market.refundWithProof(t, seller, early.blockNumber, early.header, early.key, early.nodes);
         _deliver(t);
         vm.expectRevert(ArchiveTicketMarket.HeldByBuyer.selector);
-        market.refundWithProof(t, p.blockNumber, p.header, p.key, p.nodes);
-        market.release(t);
+        market.refundWithProof(t, seller, p.blockNumber, p.header, p.key, p.nodes);
+        market.release(t, seller);
     }
 
     function test_a_seller_who_mints_the_ticket_leaves_the_buyer_a_refund() public {
@@ -515,7 +516,7 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         assertEq(sale.offeredTo(t), buyer);
         vm.roll(vm.getBlockNumber() + market.DELIVERY_BLOCKS() + 1);
         uint256 before = buyer.balance;
-        market.refund(t);
+        market.refund(t, seller);
         assertEq(buyer.balance, before + ASK);
     }
 
@@ -549,10 +550,10 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
     function test_the_seller_can_call_it_off_and_refund_at_once() public {
         uint256 t = _bought();
         vm.prank(stranger);
-        vm.expectRevert(ArchiveTicketMarket.NotSeller.selector);
+        vm.expectRevert(ArchiveTicketMarket.NoDeal.selector);
         market.cancel(t);
         vm.prank(buyer);
-        vm.expectRevert(ArchiveTicketMarket.NotSeller.selector);
+        vm.expectRevert(ArchiveTicketMarket.NoDeal.selector);
         market.cancel(t);
         uint256 before = buyer.balance;
         vm.prank(seller);
@@ -563,6 +564,87 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         market.list(t, ASK, vm.getBlockTimestamp() + 1 days); // free to list again
     }
 
+    // ───────────── the payment window (fifth review) ─────────────
+
+    function test_a_seller_who_parks_the_ticket_cant_sell_it_late_at_the_old_price() public {
+        uint256 t = _bought();
+        uint256 opened = vm.getBlockNumber();
+        // The seller parks it in another wallet (say behind a receipt the buyer can't prove): no refund, no cancel.
+        _offer(t, stranger);
+        vm.prank(stranger, stranger);
+        sale.acceptTicket(t);
+        vm.roll(opened + market.DELIVERY_BLOCKS() + 1);
+        vm.expectRevert(ArchiveTicketMarket.NotWithSeller.selector);
+        market.refund(t, seller);
+        vm.prank(seller);
+        vm.expectRevert(ArchiveTicketMarket.NotWithSeller.selector);
+        market.cancel(t);
+        // Past the payment window the parked ticket reaches the buyer after all, and can't earn the price.
+        vm.roll(opened + market.PAY_BLOCKS() + 1);
+        vm.prank(stranger, stranger);
+        sale.transferTicket(t, buyer);
+        vm.prank(buyer, buyer);
+        sale.acceptTicket(t);
+        vm.expectRevert(ArchiveTicketMarket.TooLate.selector);
+        market.release(t, seller);
+        assertEq(address(market).balance, ASK, "frozen: nobody gains");
+    }
+
+    function test_a_delivery_inside_the_window_is_paid_after_it_by_proof() public {
+        uint256 t = _bought();
+        uint256 opened = vm.getBlockNumber();
+        vm.roll(opened + market.PAY_BLOCKS() - 5);
+        uint256 deliveredIn = vm.getBlockNumber();
+        Vm.Log[] memory logs = _deliver(t);
+        vm.roll(opened + market.PAY_BLOCKS()); // the last block release() works
+        market.release(t, seller);
+        // (A second deal shows the proof path after the window.)
+        uint256 t2 = _bought();
+        uint256 opened2 = vm.getBlockNumber();
+        vm.roll(opened2 + market.PAY_BLOCKS() - 5);
+        deliveredIn = vm.getBlockNumber();
+        logs = _deliver(t2);
+        _moveOn(t2);
+        vm.roll(opened2 + market.PAY_BLOCKS() + 50); // the window has closed; the delivery was inside it
+        vm.expectRevert(ArchiveTicketMarket.TooLate.selector);
+        market.release(t2, seller);
+        Proof memory p = _proof(deliveredIn, logs, true);
+        uint256 before = seller.balance;
+        vm.prank(stranger);
+        market.releaseWithProof(t2, seller, p.blockNumber, p.header, p.key, p.nodes);
+        assertEq(seller.balance, before + ASK);
+    }
+
+    function test_a_delivery_after_the_window_earns_nothing_by_proof_either() public {
+        uint256 t = _bought();
+        uint256 opened = vm.getBlockNumber();
+        vm.roll(opened + market.PAY_BLOCKS() + 1);
+        uint256 deliveredIn = vm.getBlockNumber();
+        Vm.Log[] memory logs = _deliver(t);
+        _moveOn(t);
+        vm.roll(deliveredIn + 1);
+        Proof memory p = _proof(deliveredIn, logs, true);
+        vm.expectRevert(ArchiveTicketMarket.BlockAfterWindow.selector);
+        _releaseWith(t, p);
+    }
+
+    function test_a_seller_with_a_dead_deal_cant_list_that_ticket_again_but_others_can() public {
+        uint256 t = _bought();
+        _offer(t, stranger);
+        vm.prank(stranger, stranger);
+        sale.acceptTicket(t);
+        // The seller's deal is stuck (the ticket left it); the new holder lists and sells as usual.
+        vm.prank(stranger);
+        market.list(t, ASK, vm.getBlockTimestamp() + 1 days);
+        vm.deal(buyer2, 1 ether);
+        vm.prank(buyer2, buyer2);
+        market.buy{value: ASK}(t);
+        (address b2,,) = market.deals(t, stranger);
+        assertEq(b2, buyer2);
+        (address b1,,) = market.deals(t, seller);
+        assertEq(b1, buyer, "the first deal is untouched");
+    }
+
     // ───────────── payouts ─────────────
 
     function test_a_wallet_that_refuses_eth_is_paid_anyway() public {
@@ -570,7 +652,7 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         _deliver(t);
         vm.etch(seller, address(new RefusesEth()).code); // e.g. a 7702 delegation that reverts on receive
         uint256 before = seller.balance;
-        market.release(t);
+        market.release(t, seller);
         assertEq(seller.balance, before + ASK);
     }
 
@@ -581,10 +663,10 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         Greedy(payable(seller)).arm(market, t);
         vm.deal(address(market), address(market).balance + 1 ether); // others' money waiting here
         uint256 before = seller.balance;
-        market.release(t);
+        market.release(t, seller);
         assertEq(seller.balance, before + ASK, "paid once");
         assertEq(address(market).balance, 1 ether, "nothing else taken");
-        (address b,,,) = market.deals(t);
+        (address b,,) = market.deals(t, seller);
         assertEq(b, address(0));
     }
 
