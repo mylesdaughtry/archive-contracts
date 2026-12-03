@@ -157,6 +157,21 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         assertEq(this.rootOf(p.header), root, "header layout");
     }
 
+    /// EIP-2935's history contract, as deployed on mainnet at 0x0000F90827F1C53a10cb7A02335B175320002935 (its runtime
+    /// code, read from the chain): it answers a block number within the last 8191 blocks with slot `number % 8191`.
+    bytes constant EIP2935_CODE =
+        hex"3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f5260205ff35b5f5ffd5b5f35611fff60014303065500";
+
+    /// Block `n`'s hash in EIP-2935's history, whatever the toolchain: Foundry's Prague EVM has the contract and
+    /// `vm.setBlockhash` fills it on recent versions, not on older ones (1.7.1 has no code there). So the test puts
+    /// mainnet's runtime code there itself and writes the slot.
+    function _history(uint256 n, bytes32 h) internal {
+        address a = BlockHashLib.HISTORY_STORAGE_ADDRESS;
+        if (a.code.length == 0) vm.etch(a, EIP2935_CODE);
+        assertEq(keccak256(a.code), keccak256(EIP2935_CODE), "EIP-2935's history contract, as on mainnet");
+        vm.store(a, bytes32(n % 8191), h);
+    }
+
     /// A proof for block `n`, made while the chain is already past it (BLOCKHASH answers for it).
     function _proofLater(uint256 n, Vm.Log[] memory logs) internal returns (Proof memory) {
         return _proof(n, logs, true);
@@ -346,8 +361,8 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         Vm.Log[] memory logs = _deliver(t);
         _moveOn(t);
         vm.roll(deliveredIn + 1);
-        Proof memory p = _proof(deliveredIn, logs, true); // Foundry's Prague EVM keeps EIP-2935's history contract too
-        assertGt(BlockHashLib.HISTORY_STORAGE_ADDRESS.code.length, 0, "the real history contract");
+        Proof memory p = _proof(deliveredIn, logs, true);
+        _history(deliveredIn, keccak256(p.header));
         vm.roll(deliveredIn + 7000); // a day on: past BLOCKHASH's 256 blocks, inside the history
         assertEq(blockhash(deliveredIn), bytes32(0), "BLOCKHASH has forgotten it");
         uint256 before = seller.balance;
@@ -355,6 +370,20 @@ contract ArchiveTicketMarketTest is LiquidityHarness {
         assertEq(seller.balance, before + ASK);
         vm.roll(deliveredIn + 8193); // past the history's 8191 blocks: the chain no longer knows that block's hash
         assertEq(BlockHashLib.blockHash(deliveredIn), bytes32(0), "out of the window");
+    }
+
+    function test_without_the_history_contract_an_old_proof_fails_closed() public {
+        uint256 t = _bought();
+        vm.roll(vm.getBlockNumber() + 1);
+        uint256 deliveredIn = vm.getBlockNumber();
+        Vm.Log[] memory logs = _deliver(t);
+        _moveOn(t);
+        vm.roll(deliveredIn + 1);
+        Proof memory p = _proof(deliveredIn, logs, true);
+        vm.etch(BlockHashLib.HISTORY_STORAGE_ADDRESS, ""); // a chain or toolchain without EIP-2935
+        vm.roll(deliveredIn + 7000);
+        vm.expectRevert(BlockHashLib.BlockHashMismatch.selector);
+        _releaseWith(t, p);
     }
 
     function test_a_pre_offered_ticket_taken_in_the_purchase_block_is_provable() public {
