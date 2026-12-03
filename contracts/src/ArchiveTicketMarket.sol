@@ -37,7 +37,9 @@ interface IArchiveTickets {
 ///         made in time but accepted after the payment window pays no one (the buyer has the ticket, the ETH stays here).
 ///         The market can't end an offer, nor tell a late accept of an old offer from a parked ticket's late delivery.
 ///         Nor can it order two events inside one block: a transfer elsewhere in the purchase's own block, behind the
-///         buy, can't be proved for a refund, and the ETH stays here unless the ticket reaches the buyer in the window.
+///         buy, can't be proved for a refund. The ETH then stays here until the ticket reaches the buyer in the window,
+///         comes back to the seller's address (`cancel`, or `refund` after `DELIVERY_BLOCKS`), or that address sends it
+///         elsewhere in a later block (`refundWithProof`).
 ///         Rules for sellers, which the mint page follows: offer the ticket only to the buyer's own address, and move it
 ///         nowhere else while the deal is open (any transfer to another wallet, even one the buyer names or the seller's
 ///         own, or to its own address, lets the buyer take the ETH back); offer it only after the purchase and well

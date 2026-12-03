@@ -8,4 +8,7 @@
 Each lists the renderer, the factory, the artist, the configuration, and every piece's seed, address, private asset
 id and ABI-encoded constructor arguments (for Etherscan verification). Forge's own receipts go to `../broadcast/`.
 
-Nothing has been deployed yet.
+`script/DeployTicketMarket.s.sol` writes `ticket-market-<chainid>.json` (the market, its sale and the block).
+
+These records are git-ignored. The mainnet addresses are in the top-level [`AUDIT.md`](../../AUDIT.md) and
+[`README.md`](../../README.md).

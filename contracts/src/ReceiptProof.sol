@@ -19,7 +19,11 @@ library ReceiptProof {
     // ───────────── RLP ─────────────
 
     /// @dev The item at `at` in `b`: whether it's a list, where its payload starts, its length, and where the item ends.
-    function item(bytes memory b, uint256 at) internal pure returns (bool list, uint256 start, uint256 len, uint256 end) {
+    function item(bytes memory b, uint256 at)
+        internal
+        pure
+        returns (bool list, uint256 start, uint256 len, uint256 end)
+    {
         if (at >= b.length) revert BadRlp();
         uint256 p = uint8(b[at]);
         if (p < 0x80) return (false, at, 1, at + 1); // a single byte is its own payload

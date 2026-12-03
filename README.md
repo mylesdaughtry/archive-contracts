@@ -5,7 +5,9 @@ pool on Ethereum. Each piece is its own small contract that Tacit's `Confidentia
 minting a piece opens a position backed by TAC/cETH liquidity, and the piece is held as a private note. A paid sale
 (tickets, a block-hash draw, waves) decides who may mint which piece.
 
-**Status: under audit, not deployed.** Start with **[AUDIT.md](AUDIT.md)**: scope, how it works, roles, the properties
+**Status: live on Ethereum mainnet.** The series was deployed December 2, 2026 (sale
+`0x38fb67B3cae065D1a7C284C9ccE6Bf08d2138e4a`) and the ticket market December 3
+(`0xFe14F246C0277DfB0192b6Af824b30C2Cabdcd51`, from the `ticket-market` branch). Start with **[AUDIT.md](AUDIT.md)**: scope, how it works, roles, the properties
 to check, known limits and how to run the tests. [`contracts/README.md`](contracts/README.md) covers the design in depth.
 
 ## Layout

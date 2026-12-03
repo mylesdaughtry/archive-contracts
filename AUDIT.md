@@ -10,7 +10,9 @@ public notice board (`ArchiveBoard`) records listings and bids for resales; it h
 (`ArchiveTicketMarket`, new) sells unminted tickets for ETH, escrowing the buyer's ETH until the ticket reaches them.
 
 The series is live on Ethereum mainnet (deployed December 2; sale `0x38fb67B3cae065D1a7C284C9ccE6Bf08d2138e4a`, sold
-out). Those contracts can't change. The ticket market is not deployed yet: it would be deployed against that sale.
+out). Those contracts can't change. The ticket market was deployed against that sale on December 3:
+`0xFe14F246C0277DfB0192b6Af824b30C2Cabdcd51` (block 26552510, 7,200 / 21,600-block windows), built from this branch's
+source as committed with the seventh review's changes, and verified on Sourcify (full match).
 
 The code under review is the latest commit on `main` of
 [github.com/mylesdaughtry/archive-contracts](https://github.com/mylesdaughtry/archive-contracts) (a folder copy carries
@@ -24,8 +26,11 @@ runs. The fifth (IMD, December 2 to 3) was the ticket market's first, of commit 
 all fixed in `0ceb3c3`. The sixth (IMD, December 3) re-reviewed it at `b253521`: 2 medium, 2 low and 1 info. One is
 fixed in the contract (a buyer can no longer hold two open deals on one ticket); the other three findings are limits of
 the design the market can't close on-chain, now described as they really are, with the rules the mint page follows; the
-info is fixed in the tests (see "Sixth review" under "Already reviewed"). Nothing else in `src/` changed, and
-`ReceiptProof.sol` didn't change either. **The code for this round is on the `ticket-market` branch.**
+info is fixed in the tests (see "Sixth review" under "Already reviewed"). The seventh (IMD, December 3) re-reviewed it
+at `e8b0261`: nothing above info. Its three info findings: a missing test (added), and an on-chain option for each of
+two kept limits (low 3 and low 4), left as limits (see "Seventh review"). Since `e8b0261` the market's source changed
+in its header comment only, and `ReceiptProof.sol` only by the formatter. **The code for this round is on the
+`ticket-market` branch.**
 
 1. **`ArchiveTicketMarket.sol` (changed since the fifth review) and `ReceiptProof.sol`. The main focus.**
    `ArchiveSale` (immutable, deployed) moves a ticket only by `transferTicket` (the holder offers it) and `acceptTicket`
@@ -88,24 +93,25 @@ accept a value or a log that isn't in the block.
   ticket and the ETH stays here for good. The buyer, not the seller, picks that block (sixth review, medium 1). The
   seller's defence: an offer still unaccepted at the end of the window is taken back (`transferTicket(ticket,
   address(0))`) and the deal cancelled, in block openedAt + `PAY_BLOCKS` at the latest; the buyer is refunded and can
-  no longer accept. The mint page already calls a sale off that way (take back the offer, then `cancel`); before the
-  market is enabled it will also show a seller whose offer waits that deadline, and won't send a buyer's accept once
-  the window has passed (the market isn't deployed yet). Not done on-chain: recording a timely offer and then paying a later direct
+  no longer accept. The mint page calls a sale off that way (take back the offer, then `cancel`), shows a seller whose
+  offer waits that deadline (with an alert from 600 blocks before it), and won't send a buyer's accept from 50 blocks
+  before the window's end, rechecked on-chain right before sending. Not done on-chain: recording a timely offer and then paying a later direct
   seller-to-buyer delivery (the judge's suggestion) would let a seller record an offer, take it back, park the ticket
   behind an unprovable receipt and re-offer whenever it suits them, which is the fifth review's medium 2 again.
 - **A transfer elsewhere in the purchase's own block can't refund.** The market can't order two events inside one
   block, so `refundWithProof` counts only blocks after the purchase's (the fifth review's low 3). A seller who lands a
   transfer elsewhere behind the buy, in its block (a bundle, or a lower tip), freezes the ETH with no unprovable
-  receipt (sixth review, low 3); the ticket can still reach the buyer inside the window and pay the seller. A freeze
-  with no gain. Before the market is enabled, the page will tell a buyer whose purchase block holds such a transfer
-  that the deal is frozen, rather than have them wait for a refund, and suggest sending purchases through a private
-  transaction service (a seller who is or pays the block's builder can still do it).
+  receipt (sixth review, low 3). The deal can still close: the ticket reaches the buyer inside the window (the seller
+  is paid), or comes back to the seller's address (`cancel`, or `refund` after 7,200 blocks), or that address sends it
+  elsewhere in a later block (`refundWithProof`; both refund the buyer). A freeze with no gain. The page tells a buyer whose purchase block holds such a transfer after the purchase's own log
+  that the deal is frozen and how it can end, rather than have them wait for a refund, and suggests sending purchases
+  through a private transaction service (a seller who is or pays the block's builder can still do it).
 - **After a transfer anywhere but to the buyer, the deal is closed before anything else.** The buyer is then owed the
   refund (for the proof's 8191 blocks). If the ticket reaches the buyer while the deal is open, the buyer can accept it,
   move it on and still take the refund: the market keeps no record of a delivery (sixth review, low 4; the fifth
   review's low 4 closed only the other order). So nobody offers the ticket to the buyer until the deal is closed:
-  `refundWithProof` first (anyone can call it; before the market is enabled, the page's "send a ticket" will do that
-  first when the receiver is the buyer of an open deal for it). A hand-over to itself (ArchiveSale lets a holder offer
+  `refundWithProof` first (anyone can call it; the page's "send a ticket" does that first when the receiver is the
+  buyer of an open deal for it, and refuses the seller's own send after such a move: the seller calls the sale off). A hand-over to itself (ArchiveSale lets a holder offer
   a ticket to its own address) counts as such a transfer, like a `cancel`.
 - **Proofs have a window of ~27 hours** after the transfer (8191 blocks). The mint page builds and submits them.
 - **Process rules the mint page enforces, not the contract:** the seller offers the ticket only to the buyer's own
@@ -370,7 +376,7 @@ adapted to the fixed contract, are in `test/audit5/` and pass (each now shows th
 1. **Medium: the buyer's accept, not the seller's offer, set the delivery block,** so a timely offer accepted after the
    payment window left the seller unpaid and the ETH locked, at no cost to the buyer → a limit of the design (offers
    never expire), now described as such, with the seller's defence (take the offer back and cancel by the end of the
-   window) in the contract header and, before the market is enabled, the page. The suggested on-chain checkpoint was not taken: it reopens the fifth
+   window) in the contract header and the page. The suggested on-chain checkpoint was not taken: it reopens the fifth
    review's medium 2 (see the accepted limits). On record: `test_limit_an_accept_after_the_payment_window_pays_no_one`,
    the defence and the last-block control.
 2. **Medium: with deals keyed by (ticket, seller), a buyer could open a second deal on a ticket beside a stuck one, and
@@ -382,11 +388,34 @@ adapted to the fixed contract, are in `test/audit5/` and pass (each now shows th
 4. **Low: the fifth review's low 4 was closed in one order only:** after a stray transfer (even a hand-over to itself),
    a buyer who accepts the ticket, moves it on and then takes the refund by proof gets both → a limit (the market
    keeps no delivery record): the rule is to close the deal (`refundWithProof`) before the ticket goes anywhere near the
-   buyer, which the page will do before the market is enabled; a hand-over to itself counts as a transfer elsewhere. On record, both orders.
+   buyer, which the page does; a hand-over to itself counts as a transfer elsewhere. On record, both orders.
 5. **Info: the EIP-2935 test depended on the toolchain shipping the history contract** (it failed on forge 1.7.1) →
    the test puts mainnet's runtime code at the history address itself and writes the block's slot, so it runs the
    history path on any Foundry version; a new test shows a proof older than 256 blocks fails closed
    (`BlockHashMismatch`) when the history contract is missing.
+
+**Seventh review** (IMD, December 3, of commit `e8b0261`: the ticket market's third pass; reviewers and a judge).
+Nothing critical, high, medium or low; three info. It confirmed the sixth review's medium 2 closed (a random walk of
+1,500 runs of 160 calls against the real `ArchiveSale`, checked against a model: the `buying` marker is true exactly while
+that wallet is the buyer of an open deal), found no way to break properties 12 or 13 outside the accepted limits, found
+the three kept limits described accurately and no worse than stated, and found the earlier fixes holding.
+1. **Info: `cancel` clearing the `buying` marker wasn't pinned by a test** (with that line removed, all 43 market tests
+   still passed) → `test/audit7/SeventhReview.t.sol` pins it: after a cancel the marker is clear and the same buyer
+   buys the ticket again. With the line removed, it fails ("cleared by cancel").
+2. **Info: the same-block limit (sixth review, low 3) has an on-chain fix:** prove the market's own `Bought` receipt
+   in the purchase block too and order the two by receipt index, refusing a second purchase of one seller's ticket in
+   one block → not taken for now: it adds a second receipt proof and a storage write to every `buy` to close a freeze
+   with no gain that needs the seller to order transactions inside the purchase block; the page's rule stands (a buyer
+   whose purchase block holds such a transfer is told, and purchases go through a private transaction service). Kept
+   as an option for a later version. Its wording note is fixed: the header and the accepted limits now say the freeze
+   also ends if the ticket comes back to the seller's address or is sent elsewhere from it in a later block.
+3. **Info: the delivered-buyer limit (sixth review, low 4) has an on-chain option:** refund only on the ticket's whole
+   proven way from the seller to its current holder, with no hop to the buyer → not taken (the judge calls it a design
+   change with costs): every hop needs a proof within 8,191 blocks of its own block, hiding any hop defeats it at
+   today's cost, and it doesn't cover a hand-over to another wallet of the buyer's. The rule stands: close the deal
+   (`refundWithProof`) before the ticket goes near the buyer, which the page does first.
+   Also from this review: `forge fmt --check` failed on `ReceiptProof.sol` (one signature to wrap): formatted. The
+   deployed contracts' sources are left as verified on Etherscan.
 
 ## Tests
 
@@ -396,11 +425,12 @@ forge test                                                   # all local tests
 forge test --match-path 'test/{ReceiptProof,ArchiveTicketMarket}.t.sol'      # this round: 38 pass
 forge test --match-path 'test/audit5/*'                                       # the fifth review's proofs: 5 pass
 forge test --match-path 'test/audit6/*'                                       # the sixth review's cases: 12 pass
+forge test --match-path 'test/audit7/*'                                       # the seventh review's test: 1 pass
 RENDERER_PARITY_ALL=true forge test --match-path test/ArchiveRenderer.t.sol   # renderer = JS art for all 512 seeds
 MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'          # 17 pass on a mainnet fork (block 26,529,800)
 ```
 
-- `forge test` (forge 1.8.4): 181 pass, 33 skipped (the mainnet-fork tests, without `MAINNET_RPC_URL`). The EIP-2935
+- `forge test` (forge 1.8.4): 182 pass, 33 skipped (the mainnet-fork tests, without `MAINNET_RPC_URL`). The EIP-2935
   test puts mainnet's history contract code in place itself, so it doesn't depend on the Foundry version (also run as
   forge 1.7.1 sees it, with no code at that address).
 - Local tests deploy Tacit's real `ConfidentialPool` and public AMM source; the SP1 verifier is the only stand-in.
