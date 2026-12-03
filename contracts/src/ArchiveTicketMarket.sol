@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.36;
+
+import {SafeTransferLib} from "solady/utils/SafeTransferLib.sol";
+import {BlockHashLib} from "solady/utils/BlockHashLib.sol";
+import {ReceiptProof} from "./ReceiptProof.sol";
+
+/// @dev The parts of ArchiveSale this market reads.
+interface IArchiveTickets {
+    function ticket(uint256 i) external view returns (address holder, uint64 boughtAt, uint32 seed, bool minted);
+    function offeredTo(uint256 ticket) external view returns (address);
+}
+
+/// @title ArchiveTicketMarket
+/// @notice Sells unminted Archive tickets for ETH, with neither side able to take the other's share.
+/// @dev    ArchiveSale moves a ticket only when its receiver accepts it from their own wallet, so no contract can hold
+///         one in escrow. The buyer's ETH waits here instead:
+///         1. The holder lists a ticket at a price (`list`). A buyer pays exactly that (`buy`): the ETH stays here.
+///         2. The seller offers the ticket to the buyer on the sale, and the buyer accepts it there.
+///         3. The ETH goes to the seller (`release`, anyone can call it) once the buyer holds the ticket, or on a receipt
+///            proof of the sale's own TicketTransferred(ticket, seller, buyer) log, in a block since the purchase
+///            (`releaseWithProof`: for a buyer who accepted it and moved it on).
+///         4. The ETH goes back to the buyer if, a day after the purchase, the seller still holds the ticket and hasn't
+///            got it on offer to the buyer (`refund`); at once on a receipt proof that the seller sent it to anyone
+///            else since the purchase (`refundWithProof`); or when the seller calls the deal off while still holding
+///            the ticket with no offer to the buyer standing (`cancel`).
+///         A refund never rests on the absence of a proof. Whoever accepts a ticket writes that transaction's receipt,
+///         and an EIP-7702 account can bloat it past what any transaction can prove; so each proof pays only the party
+///         the transfer works against, and bloating a receipt only blocks the other side's proof. What that leaves is
+///         spite with no gain: a buyer who accepts the ticket and hides it behind an unprovable receipt, or a seller who
+///         sends it elsewhere behind one, leaves the ETH here for good. A proof must come within ~27 hours of its
+///         transfer (BLOCKHASH, then EIP-2935's 8191-block history); the mint page builds and submits them.
+///         Rules for sellers, which the mint page follows: offer the ticket only to the buyer's own address (a transfer
+///         to any other wallet, even one the buyer names, lets the buyer take the ETH back), and only after the purchase
+///         and well before `DELIVERY_BLOCKS` run out (an offer landing after a refund is the buyer's to accept). `release`
+///         pays the seller whenever the buyer holds the ticket, however it reached them.
+///         No owner, no fee, no pause, no upgrade. Payouts are forced (a receiver that refuses ETH can't block them).
+contract ArchiveTicketMarket {
+    /// @notice The sale whose tickets this market trades.
+    IArchiveTickets public immutable SALE;
+
+    /// @notice ArchiveSale's log when a ticket changes hands: TicketTransferred(uint256 ticket, address from, address to).
+    bytes32 public constant TICKET_TRANSFERRED = keccak256("TicketTransferred(uint256,address,address)");
+    /// @notice Blocks the seller has to send the ticket after a purchase before the buyer can take the ETH back (~1 day).
+    uint256 public constant DELIVERY_BLOCKS = 7200;
+    /// @notice The longest a listing stays open.
+    uint256 public constant MAX_LISTING = 30 days;
+
+    struct Ask {
+        address seller;
+        uint64 until; // timestamp
+        uint128 price; // wei
+    }
+
+    struct Deal {
+        address buyer;
+        uint64 openedAt; // block of the purchase
+        address seller;
+        uint128 price; // wei, held here
+    }
+
+    /// @notice Each ticket's listing (seller 0 = none).
+    mapping(uint256 ticket => Ask) public asks;
+    /// @notice Each ticket's open purchase (buyer 0 = none): one at a time.
+    mapping(uint256 ticket => Deal) public deals;
+
+    error NotHolder();
+    error AlreadyMinted();
+    error BadPrice();
+    error BadTime();
+    error NotListed();
+    error ListingClosed();
+    error WrongPayment();
+    error OwnTicket();
+    error NotAWallet();
+    error OfferedElsewhere();
+    error DealOpen();
+    error NoDeal();
+    error NotDelivered();
+    error NotSeller();
+    error TooSoon();
+    error NotWithSeller();
+    error HeldByBuyer();
+    error OfferedToBuyer();
+    error BlockBeforeDeal();
+    error NoTransfer();
+
+    event Listed(uint256 indexed ticket, address indexed seller, uint256 price, uint256 until);
+    event Unlisted(uint256 indexed ticket);
+    event Bought(uint256 indexed ticket, address indexed buyer, address indexed seller, uint256 price);
+    event Paid(uint256 indexed ticket, address indexed seller, uint256 price);
+    event Refunded(uint256 indexed ticket, address indexed buyer, uint256 price);
+    event Cancelled(uint256 indexed ticket, address indexed buyer, uint256 price);
+
+    constructor(address sale) {
+        SALE = IArchiveTickets(sale);
+    }
+
+    // ───────────── listing ─────────────
+
+    /// @notice List an unminted ticket you hold at `price` wei, open until `until` (a timestamp, at most 30 days out).
+    ///         Listing again replaces the price and time.
+    function list(uint256 ticket, uint256 price, uint256 until) external {
+        (address holder,,, bool minted) = SALE.ticket(ticket);
+        if (holder != msg.sender) revert NotHolder();
+        if (minted) revert AlreadyMinted();
+        if (price == 0 || price > type(uint128).max) revert BadPrice();
+        if (until <= block.timestamp || until > block.timestamp + MAX_LISTING) revert BadTime();
+        if (deals[ticket].buyer != address(0)) revert DealOpen();
+        asks[ticket] = Ask(msg.sender, uint64(until), uint128(price));
+        emit Listed(ticket, msg.sender, price, until);
+    }
+
+    /// @notice Take your listing down.
+    function unlist(uint256 ticket) external {
+        if (asks[ticket].seller != msg.sender) revert NotListed();
+        delete asks[ticket];
+        emit Unlisted(ticket);
+    }
+
+    // ───────────── buying ─────────────
+
+    /// @notice Buy a listed ticket at its price, from your own wallet (only a wallet can accept a ticket and mint it).
+    ///         The ETH stays here until the ticket reaches you, or comes back to you if it doesn't.
+    function buy(uint256 ticket) external payable {
+        Ask memory a = asks[ticket];
+        if (a.seller == address(0)) revert NotListed();
+        if (block.timestamp > a.until) revert ListingClosed();
+        if (msg.value != a.price) revert WrongPayment();
+        if (msg.sender == a.seller) revert OwnTicket();
+        if (msg.sender != tx.origin) revert NotAWallet();
+        if (deals[ticket].buyer != address(0)) revert DealOpen();
+        (address holder,,, bool minted) = SALE.ticket(ticket);
+        if (holder != a.seller) revert NotHolder(); // the listing outlived the seller's ticket
+        if (minted) revert AlreadyMinted();
+        address offered = SALE.offeredTo(ticket);
+        if (offered != address(0) && offered != msg.sender) revert OfferedElsewhere();
+        delete asks[ticket];
+        deals[ticket] = Deal(msg.sender, uint64(block.number), a.seller, a.price);
+        emit Bought(ticket, msg.sender, a.seller, a.price);
+    }
+
+    // ───────────── paying the seller ─────────────
+
+    /// @notice Pay the seller: the buyer holds the ticket. Anyone can call it.
+    function release(uint256 ticket) external {
+        Deal memory d = _deal(ticket);
+        (address holder,,,) = SALE.ticket(ticket);
+        if (holder != d.buyer) revert NotDelivered();
+        _close(ticket, d, d.seller);
+    }
+
+    /// @notice Pay the seller on proof that the sale moved the ticket from them to the buyer in block `blockNumber`, at
+    ///         or after the purchase's block: that block's RLP header, a receipt's key in its receipts trie (the RLP of
+    ///         its transaction's index) and the trie's nodes from the root down to that receipt. Anyone can call it.
+    function releaseWithProof(
+        uint256 ticket,
+        uint256 blockNumber,
+        bytes calldata header,
+        bytes calldata key,
+        bytes[] calldata proof
+    ) external {
+        Deal memory d = _deal(ticket);
+        if (!_proves(ticket, d, blockNumber, header, key, proof, false)) revert NoTransfer();
+        _close(ticket, d, d.seller);
+    }
+
+    // ───────────── refunds ─────────────
+
+    /// @notice The ETH back to the buyer: a day after the purchase, the seller still holds the ticket and hasn't got it
+    ///         on offer to the buyer (accept it instead), or has minted it. Anyone can call it; the ETH goes to the buyer.
+    function refund(uint256 ticket) external {
+        Deal memory d = _deal(ticket);
+        if (block.number <= d.openedAt + DELIVERY_BLOCKS) revert TooSoon();
+        (address holder,,, bool minted) = SALE.ticket(ticket);
+        if (holder != d.seller) revert NotWithSeller();
+        if (!minted && SALE.offeredTo(ticket) == d.buyer) revert OfferedToBuyer();
+        _close(ticket, d, d.buyer);
+    }
+
+    /// @notice The ETH back to the buyer on proof that, since the purchase, the sale moved the ticket from the seller to a
+    ///         wallet other than the buyer's (same proof as `releaseWithProof`), while the buyer doesn't hold it now.
+    ///         Anyone can call it; the ETH goes to the buyer.
+    function refundWithProof(
+        uint256 ticket,
+        uint256 blockNumber,
+        bytes calldata header,
+        bytes calldata key,
+        bytes[] calldata proof
+    ) external {
+        Deal memory d = _deal(ticket);
+        (address holder,,,) = SALE.ticket(ticket);
+        if (holder == d.buyer) revert HeldByBuyer();
+        if (!_proves(ticket, d, blockNumber, header, key, proof, true)) revert NoTransfer();
+        _close(ticket, d, d.buyer);
+    }
+
+    /// @notice The seller calls the deal off, still holding the ticket with no offer of it to the buyer standing (take an
+    ///         offer back first, so the buyer can't accept it after the refund): the buyer gets the ETH back at once.
+    function cancel(uint256 ticket) external {
+        Deal memory d = _deal(ticket);
+        if (msg.sender != d.seller) revert NotSeller();
+        (address holder,,, bool minted) = SALE.ticket(ticket);
+        if (holder != d.seller) revert NotWithSeller();
+        if (!minted && SALE.offeredTo(ticket) == d.buyer) revert OfferedToBuyer();
+        delete deals[ticket];
+        emit Cancelled(ticket, d.buyer, d.price);
+        SafeTransferLib.forceSafeTransferETH(d.buyer, d.price);
+    }
+
+    // ───────────── internals ─────────────
+
+    function _deal(uint256 ticket) private view returns (Deal memory d) {
+        d = deals[ticket];
+        if (d.buyer == address(0)) revert NoDeal();
+    }
+
+    /// @dev Whether block `blockNumber` (at or after the purchase, its header checked against the chain's hash for it)
+    ///      holds a successful receipt with the sale's TicketTransferred(ticket, seller, to): `to` the buyer, or (with
+    ///      `elsewhere`) anyone but the buyer.
+    function _proves(
+        uint256 ticket,
+        Deal memory d,
+        uint256 blockNumber,
+        bytes calldata header,
+        bytes calldata key,
+        bytes[] calldata proof,
+        bool elsewhere
+    ) private view returns (bool) {
+        if (blockNumber < d.openedAt) revert BlockBeforeDeal();
+        BlockHashLib.verifyBlock(header, blockNumber); // reverts unless it's that block's header, within the history
+        bytes32 receiptsRoot = BlockHashLib.toShortHeader(header).receiptsRoot;
+        bytes[] memory nodes = proof;
+        bytes memory receipt = ReceiptProof.get(receiptsRoot, key, nodes);
+        bytes32[] memory topics = new bytes32[](4);
+        topics[0] = TICKET_TRANSFERRED;
+        topics[1] = bytes32(ticket);
+        topics[2] = bytes32(uint256(uint160(d.seller)));
+        topics[3] = bytes32(uint256(uint160(d.buyer)));
+        return ReceiptProof.hasLog(receipt, address(SALE), topics, elsewhere);
+    }
+
+    /// @dev Ends the deal, paying its ETH to `to` (the seller: Paid; the buyer: Refunded).
+    function _close(uint256 ticket, Deal memory d, address to) private {
+        delete deals[ticket];
+        if (to == d.seller) emit Paid(ticket, d.seller, d.price);
+        else emit Refunded(ticket, d.buyer, d.price);
+        SafeTransferLib.forceSafeTransferETH(to, d.price);
+    }
+}
