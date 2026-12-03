@@ -65,8 +65,13 @@ all fixed in this round (see "Fifth review" under "Already reviewed"). Nothing e
      the deployments file escapes `NAME` and `DESCRIPTION` (a quote or line break used to break it).
 
 
+Please confirm each of the fifth review's seven findings is closed (listed under "Fifth review" below; the reviewers'
+proofs are in `test/audit5/`, adapted to show each attack refused), and check that the fixes opened nothing new,
+above all the payment window (`PAY_BLOCKS`) and deals keyed by (ticket, seller).
+
 Please try hardest to break properties 12 and 13 below: take a buyer's ETH without delivering, get a ticket and a
-refund, get paid while keeping the ticket, or make `ReceiptProof` accept a value or a log that isn't in the block.
+refund, get paid while keeping the ticket, get paid for a delivery after the payment window, or make `ReceiptProof`
+accept a value or a log that isn't in the block.
 
 **Already decided and accepted for the market** (please don't re-report, but do say if one is worse than described):
 - **Freezes with no gain.** A buyer who accepts the ticket and hides it behind an unprovable receipt, or a seller who
@@ -161,11 +166,13 @@ Solady; forge-std. `ShieldedEditionFactory.sol` and the `art/` folder aren't use
     block, move or delay a trade, a mint or a redeem. A published redeem key gives nobody a way to take a piece's
     backing (liquidation and top-ups revert; a redeem must burn the note).
 
-12. **The ticket market:** a buyer's ETH goes to the seller only if the ticket went from that seller to that buyer
-    after the purchase (or the buyer holds it); it goes back to the buyer only if the ticket is still with the seller a
-    day on, went from the seller to someone else, or the seller calls the deal off holding it; no deal's ETH can pay
-    another deal or anyone but its buyer and seller; nobody gets both the ticket and the ETH; a receiver that refuses
-    ETH or re-enters can't block or double a payout.
+12. **The ticket market:** a buyer's ETH goes to the seller only if, within the payment window, the ticket went from
+    that seller to that buyer from the purchase on (or the buyer holds it), and never while the seller holds it again;
+    it goes back to the buyer only if the ticket is still with the seller a day on, went from the seller to someone
+    else after the purchase, or the seller calls the deal off holding it, and never while an offer of it (unminted) to
+    the buyer stands; no deal's ETH can pay another deal or anyone but its buyer and seller; nobody gets both the ticket and the
+    ETH; one seller's dead deal never stops another holder listing or selling the ticket; a receiver that refuses ETH or
+    re-enters can't block or double a payout.
 13. **`ReceiptProof`:** given a genuine receipts root, `get` returns only a value genuinely stored under the key, and
     `hasLog` reports only a log genuinely in that receipt, from a successful transaction; `BlockHashLib.verifyBlock` and
     `toShortHeader` read the same header, so the root is that block's.
