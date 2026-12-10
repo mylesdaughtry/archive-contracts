@@ -143,6 +143,31 @@ contract WitnessCurveForkTest is Test {
         assertEq(token.balanceOf(address(wit)), before - aliceAlloc * UNIT, "WIT wrapped (burned) into a note");
     }
 
+    /// The claim lands a REAL, settle-able deposit on the live pool: not just a burn, but a pending deposit
+    /// bound to (WIT asset id, value, commit) exactly as the pool's own `wrap` derives it — the on-chain half
+    /// of "the claim settles into a spendable note". The claimant then settles THIS deposit into a note with
+    /// a guest proof; that settle is Tacit's generic deposit->note primitive (asset-agnostic), not WIT code,
+    /// so the WIT-specific path is fully covered here. depositStatus: 0 none, 1 pending, 2 consumed.
+    function test_fork_claim_registers_a_pending_deposit_on_live_pool() public onlyFork {
+        vm.startPrank(artist);
+        wit.authorizeSeed();
+        wit.advanceAirdrop(10_000);
+        vm.stopPrank();
+
+        bytes32 commit = keccak256("alice-settle-note");
+        vm.prank(alice);
+        wit.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, aliceAlloc, commit);
+
+        // The pool binds the deposit to the in-system VALUE (amount / unitScale). WIT's unitScale is 1e10, and
+        // claimAirdrop wraps aliceAlloc * 1e10, so value == aliceAlloc. depositId = _hash3(assetId, value, commit).
+        bytes32 depositId = keccak256(abi.encode(wit.ASSET_ID(), aliceAlloc, commit));
+        assertEq(POOL.depositStatus(depositId), 1, "claim registered a PENDING, settle-able deposit on the live pool");
+
+        // And the deposit id is bound to the exact value: a wrong-value id is not pending (nothing stray registered).
+        bytes32 wrongValueId = keccak256(abi.encode(wit.ASSET_ID(), aliceAlloc + 1, commit));
+        assertEq(POOL.depositStatus(wrongValueId), 0, "only the exact (asset, value, commit) deposit exists");
+    }
+
     /// An unauthorized claim (not in the tree) is refused before any wrap.
     function test_fork_unauthorized_claim_reverts() public onlyFork {
         vm.startPrank(artist);
