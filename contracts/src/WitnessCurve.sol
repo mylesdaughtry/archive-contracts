@@ -54,12 +54,22 @@ interface IWitnessToken {
 ///         - The drip schedule (which FDV unlocks which tranche). advanceAirdrop is artist-only with
 ///           no on-chain schedule; if the artist never advances it, the airdrop stays locked.
 ///
-///         TRUST ASSUMPTION — the pool's lineage steward (a Tacit role, not us) can retire this
-///         pool generation. Claims are atomic wraps, and a pool-minted asset may still be wrapped
-///         in a retired generation, so a retirement does not strand an in-flight claim; but the
-///         WIT/cETH market lives in the active generation. This is a property of Tacit, documented
-///         rather than guarded, since guarding it (reverting on retirement) would itself be able to
-///         brick claims.
+///         TRUST ASSUMPTION / LIFECYCLE — the pool's lineage steward (a Tacit role, not us) can
+///         retire this pool generation (createNextGen sets successor()). POOL, ASSET_ID and the WIT
+///         token's MINTER are all immutable and bound to the generation at deploy, so after a
+///         retirement:
+///         - WIT/cETH trading and LP ADDS revert PoolRetired (the market is exit-only); removals,
+///           withdrawals and deposit consumption stay open, so nothing already in the pool is lost.
+///         - WIT cannot be re-registered via registerMinted on the successor generation: MINTER
+///           still returns the retired pool, so the successor would only accept WIT as an ordinary
+///           escrowed ERC20, not the pool-minted canonical asset the design is built on.
+///         - claimAirdrop keeps working (a pool-minted asset may still be wrapped in a retired
+///           generation), so no in-flight claim is stranded — but a claimant then settles + unwraps
+///           to public WIT rather than holding a tradeable private note.
+///         The constructor REFUSES to deploy into an already-retired pool (successor() != 0). A
+///         retirement AFTER deploy is a property of Tacit, documented rather than guarded here, since
+///         reverting claims on retirement would itself be able to brick them. Migrating to a new
+///         generation means a fresh deploy (a new token + asset id), a launch-time decision.
 contract WitnessCurve {
     // ───────────────────────── immutables / config ─────────────────────────
 
@@ -95,7 +105,8 @@ contract WitnessCurve {
     bool public seeded; // the one-time seed release has happened
     uint256 public unlockedBps; // airdrop drip: bps of each allocation currently claimable (0..10000), monotonic up
     uint256 public airdropAuthorized; // running sum of claimed amounts; ≤ AIRDROP_TOTAL
-    mapping(address => uint256) public claimed; // airdrop: cumulative WIT claimed by this wallet (one leaf per wallet)
+    mapping(bytes32 => uint256) public claimed; // airdrop: cumulative WIT claimed against each merkle LEAF
+        // (keyed by leaf, not wallet, so a wallet that holds two backing leaves drips both independently)
 
     // ───────────────────────── errors / events ─────────────────────────
 
@@ -103,6 +114,8 @@ contract WitnessCurve {
     error ZeroAmount();
     error AboveU64();
     error SupplyNotExact();
+    error BadRoot();
+    error PoolRetired();
     error OnlyArtist();
     error AlreadySeeded();
     error NotSeeded();
@@ -129,6 +142,14 @@ contract WitnessCurve {
         if (seedAmount == 0) revert ZeroAmount();
         if (seedAmount > U64_MAX || airdropTotal > U64_MAX) revert AboveU64();
         if (seedAmount + airdropTotal != HARD_CAP) revert SupplyNotExact(); // all 21M accounted for, nothing stranded
+        // A non-zero airdrop MUST have a non-zero root (and vice-versa): no proof can verify against a zero
+        // root, so a zero-root airdrop would lock that whole share in this immutable contract forever.
+        if ((airdropRoot == bytes32(0)) != (airdropTotal == 0)) revert BadRoot();
+        // Refuse to deploy into a RETIRED pool generation. registerMinted + createPair would still succeed,
+        // but the founding LP add and all trading revert PoolRetired — a dead launch. Fail-open if the pool
+        // exposes no successor().
+        (bool ok, bytes memory ret) = pool.staticcall(abi.encodeWithSignature("successor()"));
+        if (ok && ret.length >= 32 && abi.decode(ret, (address)) != address(0)) revert PoolRetired();
         POOL = pool;
         ARTIST = artist;
         AIRDROP_ROOT = airdropRoot;
@@ -155,9 +176,11 @@ contract WitnessCurve {
         return HARD_CAP;
     }
 
-    /// @notice WIT still held here, undistributed, in 8-dec value units. Exact: no path over-reports.
+    /// @notice WIT still RELEASABLE from here, in 8-dec value units: the unreleased seed plus the unclaimed
+    ///         airdrop. Derived from this contract's own counters, not the token balance — so WIT that is
+    ///         transferred or unwrapped INTO the distributor (which no path can release) is never counted.
     function undistributed() external view returns (uint256) {
-        return IWitnessToken(address(TOKEN)).balanceOf(address(this)) / UNIT_SCALE;
+        return (seeded ? 0 : SEED_AMOUNT) + (AIRDROP_TOTAL - airdropAuthorized);
     }
 
     // ───────────────────────── seed ─────────────────────────
@@ -203,11 +226,11 @@ contract WitnessCurve {
         bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(msg.sender, allocation))));
         if (!MerkleProofLib.verifyCalldata(proof, AIRDROP_ROOT, leaf)) revert BadProof();
         uint256 unlocked = (allocation * unlockedBps) / 10_000;
-        uint256 taken = claimed[msg.sender];
+        uint256 taken = claimed[leaf]; // per-leaf: a wallet with two leaves claims both in full
         if (unlocked <= taken) revert NothingToClaim(); // underflow-safe; also covers unlockedBps == 0
         if (amount > unlocked - taken) revert AmountMismatch(); // may claim ≤ the unlocked remainder
         if (airdropAuthorized + amount > AIRDROP_TOTAL) revert AirdropExhausted();
-        claimed[msg.sender] = taken + amount;
+        claimed[leaf] = taken + amount;
         airdropAuthorized += amount;
         // Burn `amount` of WIT held here into a confidential note bound to the claimant's commit.
         IConfidentialPool(POOL).wrap(ASSET_ID, amount * UNIT_SCALE, commit);

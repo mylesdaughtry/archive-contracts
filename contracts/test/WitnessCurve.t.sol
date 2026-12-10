@@ -13,6 +13,8 @@ import {Witness} from "../src/Witness.sol";
 ///         creation is proven in the fork test.
 contract MockPool {
     mapping(bytes32 => address) public tokenOf; // assetId => canonical ERC20
+    mapping(bytes32 => bool) public usedDeposit; // keccak(assetId, value, commit) => seen (mirrors the pool's deposit registry)
+    address public successorAddr; // non-zero == this generation is retired
 
     struct WrapCall {
         bytes32 assetId;
@@ -28,6 +30,15 @@ contract MockPool {
     error NotRegistered();
     error AmountNotAligned();
     error ValueTooLarge();
+    error DepositExists();
+
+    function successor() external view returns (address) {
+        return successorAddr;
+    }
+
+    function setSuccessor(address s) external {
+        successorAddr = s;
+    }
 
     function registerMinted(address token, string calldata, string calldata, uint8 tacitDecimals)
         external
@@ -45,6 +56,9 @@ contract MockPool {
         if (tok == address(0)) revert NotRegistered();
         if (amount == 0 || amount % 1e10 != 0) revert AmountNotAligned(); // mirrors _amountToValue
         if (amount / 1e10 > type(uint64).max) revert ValueTooLarge(); // mirrors _ckU64 on the value
+        bytes32 depositId = keccak256(abi.encode(assetId, amount / 1e10, commit)); // mirrors the pool's _hash3
+        if (usedDeposit[depositId]) revert DepositExists(); // the real pool rejects a repeated deposit
+        usedDeposit[depositId] = true;
         Witness(tok).burn(msg.sender, amount); // the real pool burns the wrapper's tokens on wrap
         wraps.push(WrapCall(assetId, amount, commit, msg.sender));
     }
@@ -271,7 +285,7 @@ contract WitnessCurveTest is Test {
         uint256 t1 = (aliceAlloc * 2_000) / 10_000;
         vm.prank(alice);
         c.claimAirdrop(_proof(bobLeaf), aliceAlloc, t1, keccak256("t1"));
-        assertEq(c.claimed(alice), t1);
+        assertEq(c.claimed(aliceLeaf), t1);
         // nothing new until the next tranche
         vm.prank(alice);
         vm.expectRevert(WitnessCurve.NothingToClaim.selector);
@@ -282,7 +296,7 @@ contract WitnessCurveTest is Test {
         uint256 t2 = (aliceAlloc * 3_000) / 10_000;
         vm.prank(alice);
         c.claimAirdrop(_proof(bobLeaf), aliceAlloc, t2, keccak256("t2"));
-        assertEq(c.claimed(alice), (aliceAlloc * 5_000) / 10_000);
+        assertEq(c.claimed(aliceLeaf), (aliceAlloc * 5_000) / 10_000);
     }
 
     // ───────────── airdrop claim (wraps into a confidential note) ─────────────
@@ -292,7 +306,7 @@ contract WitnessCurveTest is Test {
         uint256 before = token.balanceOf(address(wit));
         vm.prank(alice);
         wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, aliceAlloc, commit); // 100% unlocked
-        assertEq(wit.claimed(alice), aliceAlloc);
+        assertEq(wit.claimed(aliceLeaf), aliceAlloc);
         assertEq(wit.airdropAuthorized(), aliceAlloc);
         // the contract wrapped exactly amount*UNIT to the claimant's commit, burning its own tokens
         (bytes32 a, uint256 amt, bytes32 cm, address from) = pool.lastWrap();
@@ -342,7 +356,7 @@ contract WitnessCurveTest is Test {
         c.advanceAirdrop(5_000); // next tranche lands before alice's claim executes
         vm.prank(alice);
         c.claimAirdrop(_proof(bobLeaf), aliceAlloc, built, keccak256("t1"));
-        assertEq(c.claimed(alice), built, "authorized exactly her note's amount, not the new 50%");
+        assertEq(c.claimed(aliceLeaf), built, "authorized exactly her note amount, not the new 50%");
     }
 
     /// AirdropExhausted fires when claims would exceed AIRDROP_TOTAL even though the tree sums higher —
@@ -398,9 +412,83 @@ contract WitnessCurveTest is Test {
         bytes32 commit = keccak256("real-airdrop-note");
         vm.prank(claimant);
         w.claimAirdrop(proof, alloc, alloc, commit);
-        assertEq(w.claimed(claimant), alloc, "real root + proof accepted");
+        assertEq(w.claimed(_leaf(claimant, alloc)), alloc, "real root + proof accepted");
         (, uint256 amt,,) = pool.lastWrap();
         assertEq(amt, alloc * UNIT, "wrapped the exact allocation");
         assertLe(alloc, uint256(type(uint64).max));
+    }
+
+    // ───────────── re-audit (ae2f928) low fixes ─────────────
+
+    /// #1: a wallet with TWO leaves in the root can claim both in full (claims are keyed by leaf).
+    function test_dup_leaf_both_claimable() public {
+        bytes32 big = _leaf(alice, 100e8);
+        bytes32 small = _leaf(alice, 50e8);
+        uint256 total = 150e8;
+        WitnessCurve c = new WitnessCurve(address(pool), artist, _pair(big, small), HARD_CAP - total, total);
+        vm.startPrank(artist);
+        c.authorizeSeed();
+        c.advanceAirdrop(10_000);
+        vm.stopPrank();
+        vm.startPrank(alice);
+        c.claimAirdrop(_proof(small), 100e8, 100e8, keccak256("n1"));
+        c.claimAirdrop(_proof(big), 50e8, 50e8, keccak256("n2")); // second leaf, same wallet
+        vm.stopPrank();
+        assertEq(c.airdropAuthorized(), total, "both committed allocations released");
+        assertEq(c.undistributed(), 0, "nothing stranded");
+    }
+
+    /// #2: a non-zero airdrop behind a zero root would lock that share forever — rejected at deploy.
+    function test_constructor_rejects_zero_root_with_airdrop() public {
+        vm.expectRevert(WitnessCurve.BadRoot.selector);
+        new WitnessCurve(address(pool), artist, bytes32(0), HARD_CAP - AIRDROP_TOTAL, AIRDROP_TOTAL);
+    }
+
+    /// #2: an all-seed launch (no airdrop) with a zero root is valid.
+    function test_constructor_accepts_zero_root_when_no_airdrop() public {
+        WitnessCurve c = new WitnessCurve(address(pool), artist, bytes32(0), HARD_CAP, 0);
+        assertEq(c.AIRDROP_TOTAL(), 0);
+        assertEq(c.SEED_AMOUNT(), HARD_CAP);
+    }
+
+    /// #3: undistributed() is counter-based, so WIT sent INTO the distributor is not counted as releasable.
+    function test_undistributed_exact_after_donation() public {
+        // wit is seeded + fully unlocked in setUp; alice + bob fully claim to empty the airdrop
+        vm.prank(alice);
+        wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, aliceAlloc, keccak256("a"));
+        vm.prank(bob);
+        wit.claimAirdrop(_proof(aliceLeaf), bobAlloc, bobAlloc, keccak256("b"));
+        assertEq(wit.airdropAuthorized(), AIRDROP_TOTAL, "airdrop fully claimed");
+        assertEq(wit.undistributed(), 0, "nothing left to distribute");
+        // a stray transfer of WIT into the distributor must NOT reappear as releasable
+        vm.prank(artist);
+        token.transfer(address(wit), 5e18);
+        assertEq(wit.undistributed(), 0, "donation is not counted as distributable");
+    }
+
+    /// #4: deploying into a retired pool generation (successor() != 0) is refused.
+    function test_constructor_rejects_retired_pool() public {
+        MockPool retired = new MockPool();
+        retired.setSuccessor(address(0xdead));
+        vm.expectRevert(WitnessCurve.PoolRetired.selector);
+        new WitnessCurve(address(retired), artist, root, SEED, AIRDROP_TOTAL);
+    }
+
+    /// #5c: the pool rejects a repeated deposit (same assetId/value/commit), so a reused commit reverts;
+    /// a fresh commit still works, so the claim is never lost.
+    function test_claim_duplicate_deposit_reverts_but_fresh_commit_works() public {
+        WitnessCurve c = _fresh();
+        vm.startPrank(artist);
+        c.authorizeSeed();
+        c.advanceAirdrop(10_000);
+        vm.stopPrank();
+        bytes32 reused = keccak256("reused-commit");
+        vm.startPrank(alice);
+        c.claimAirdrop(_proof(bobLeaf), aliceAlloc, 400e8, reused);
+        vm.expectRevert(MockPool.DepositExists.selector);
+        c.claimAirdrop(_proof(bobLeaf), aliceAlloc, 400e8, reused); // same value + commit -> same deposit id
+        c.claimAirdrop(_proof(bobLeaf), aliceAlloc, 400e8, keccak256("fresh-commit")); // a fresh commit succeeds
+        vm.stopPrank();
+        assertEq(c.claimed(aliceLeaf), 800e8, "both fresh-deposit claims counted");
     }
 }

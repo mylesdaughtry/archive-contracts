@@ -32,7 +32,10 @@ contract Witness is ERC20 {
     uint256 public constant CAP = 21_000_000e18;
 
     /// @notice The ConfidentialPool — sole mint/burn authority after the one-time premint.
-    ///         registerMinted requires MINTER() == the pool.
+    ///         registerMinted requires MINTER() == the pool. Immutable, so it binds WIT to one pool
+    ///         generation: if that generation is retired, WIT cannot be re-registered on the successor
+    ///         (see WitnessCurve's lifecycle note). Chosen over lineage-following to keep the mint
+    ///         authority fixed and auditable.
     address public immutable MINTER;
 
     error NotMinter();

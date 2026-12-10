@@ -17,6 +17,8 @@ import {Witness} from "../../src/Witness.sol";
 /// Without MAINNET_RPC_URL every test here is skipped.
 contract WitnessCurveForkTest is Test {
     ConfidentialPool constant POOL = ConfidentialPool(payable(0x000000000Ed1eabD231Be41d93b719056F7febFC));
+    // Tacit's native confidential ETH (cETH / tETH), the real other side of the WIT market.
+    bytes32 constant CETH = 0x3cba71e1114af183cdeacc6b8457a474d17529fd28704480ca799d0d03126f34;
     uint256 constant DEFAULT_FORK_BLOCK = 26_529_800;
     uint256 constant UNIT = 1e10;
 
@@ -91,6 +93,16 @@ contract WitnessCurveForkTest is Test {
         console2.log("WIT market poolId created on the live pool");
     }
 
+    /// The real WIT/cETH market — the exact pair the launch uses — at the launch fee tier (2% / 50% skim).
+    /// cETH is already registered on the live pool; WIT is registered by our constructor. Both sides
+    /// registered => the slot is created, the direct answer to the re-audit's "cETH never appears" note.
+    function test_fork_WIT_cETH_pair_created() public onlyFork {
+        (bool cethRegistered,,,,,) = POOL.assets(CETH);
+        assertTrue(cethRegistered, "cETH registered on the live pool");
+        bytes32 poolId = POOL.createPair(wit.ASSET_ID(), CETH, 200, 0, bytes32(0), 5000);
+        assertTrue(poolId != bytes32(0), "WIT/cETH confidential AMM slot created at the launch fee tier");
+    }
+
     // ───────────── seed ─────────────
 
     /// The launch seed is released to the artist as the public WIT token on the live pool.
@@ -116,7 +128,7 @@ contract WitnessCurveForkTest is Test {
         vm.prank(alice);
         wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, aliceAlloc, commit);
 
-        assertEq(wit.claimed(alice), aliceAlloc, "claim recorded");
+        assertEq(wit.claimed(aliceLeaf), aliceAlloc, "claim recorded");
         assertEq(token.balanceOf(address(wit)), before - aliceAlloc * UNIT, "WIT wrapped (burned) into a note");
     }
 
