@@ -26,10 +26,11 @@ contract WitnessCurveForkTest is Test {
     address alice = makeAddr("alice");
     address bob = makeAddr("bob");
 
-    uint256 constant SEED = 10_500_000e18;
+    uint256 constant SEED = 10_500_000e8; // 8-decimal units, fits u64
     bytes32 constant SENTINEL2 = bytes32(uint256(2));
 
-    uint256 aliceAlloc = 1_000e18;
+    uint256 aliceAlloc = 1_000e8;
+    uint256 constant AIRDROP_TOTAL = 3_000e8; // aliceAlloc + bob's 2_000e8
     bytes32 aliceLeaf;
     bytes32 bobLeaf;
     bytes32 root;
@@ -65,9 +66,9 @@ contract WitnessCurveForkTest is Test {
         vm.mockCall(SP1_VERIFIER, abi.encodeWithSelector(ISP1Verifier.verifyProof.selector), "");
 
         aliceLeaf = _leaf(alice, aliceAlloc);
-        bobLeaf = _leaf(bob, 2_000e18);
+        bobLeaf = _leaf(bob, 2_000e8);
         root = _pairH(aliceLeaf, bobLeaf);
-        wit = new WitnessCurve(address(POOL), artist, root, SEED);
+        wit = new WitnessCurve(address(POOL), artist, root, SEED, AIRDROP_TOTAL);
     }
 
     function _pv() internal view returns (ConfidentialPool.PublicValues memory pv) {
@@ -112,10 +113,12 @@ contract WitnessCurveForkTest is Test {
     /// authorized amount and consumes the authorization.
     function test_fork_airdrop_claim_mints_on_live_pool() public onlyFork {
         bytes32 dest = keccak256("alice-wit-note");
-        vm.prank(artist);
-        wit.advanceAirdrop(10_000); // fully unlock the drip so the claim mints the full allocation
+        vm.startPrank(artist);
+        wit.authorizeSeed(keccak256("fork-seed")); // seed first (advanceAirdrop requires it)
+        wit.advanceAirdrop(10_000); // fully unlock so the claim authorizes the full allocation
+        vm.stopPrank();
         vm.prank(alice);
-        wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, dest);
+        wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, aliceAlloc, dest);
         assertEq(wit.pendingMint(dest), aliceAlloc);
 
         _mintSettle(aliceAlloc, dest, keccak256("alice-owner"));
@@ -133,7 +136,7 @@ contract WitnessCurveForkTest is Test {
         _mintSettle(SEED, dest, keccak256("seed-owner"));
 
         assertEq(wit.minted(), SEED, "seed minted on the live pool");
-        assertEq(wit.remainingCap(), 21_000_000e18 - SEED);
+        assertEq(wit.remainingCap(), 21_000_000e8 - SEED);
     }
 
     /// An UNauthorized sentinel-2 mint (no pending authorization) is refused by our controller even
