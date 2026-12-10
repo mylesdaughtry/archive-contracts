@@ -1,131 +1,146 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.36;
 
-import {ICdpController, CdpLeg} from "tacit/ConfidentialPool.sol";
 import {MerkleProofLib} from "solady/utils/MerkleProofLib.sol";
+import {Witness} from "./Witness.sol";
 
-/// @title  WitnessCurve — WITNESS (WIT)
-/// @notice A confidential, Tacit-native token in the Archive family. Our own immutable controller;
-///         the pool supplies the rails. WIT is this controller's own derived pool asset
-///         (`keccak("tacit-cdp-debt-v1" ‖ this)`), so this contract is its ONLY minter.
+/// @dev The slice of ConfidentialPool this distributor calls.
+interface IConfidentialPool {
+    /// Register a pool-minted canonical asset (requires token.MINTER() == this pool). Returns the
+    /// pool asset id WIT trades under. This is the call that makes WIT a REGISTERED asset — the
+    /// thing the confidential WIT/cETH AMM needs on both sides of the pair.
+    function registerMinted(address canonicalErc20, string calldata name_, string calldata symbol_, uint8 tacitDecimals)
+        external
+        returns (bytes32 assetId);
+
+    /// Escrow `amount` (underlying, 18-dec) of a pool-minted asset by BURNING it from the caller,
+    /// and register a deposit bound to `commit` that the recipient settles into a confidential note.
+    function wrap(bytes32 assetId, uint256 amount, bytes32 commit) external payable;
+}
+
+interface IWitnessToken {
+    function transfer(address to, uint256 amount) external returns (bool);
+    function balanceOf(address account) external view returns (uint256);
+}
+
+/// @title  WitnessCurve — WITNESS (WIT) launch + airdrop distributor
+/// @notice A confidential, Tacit-native meme in the Archive family. This immutable contract owns
+///         the ENTIRE 21,000,000 WIT supply at deploy (a one-time premint of the capped `Witness`
+///         ERC20 it deploys) and is the only thing that ever releases it, for exactly two purposes:
+///         the launch SEED and a backing-weighted, dripped AIRDROP. WIT trades as a pool-minted
+///         canonical asset (cUSD's own class) on the confidential WIT/cETH AMM — the pool supplies
+///         the rails and custodies the ETH; this contract never custodies ETH.
 ///
-///         UNITS. WIT is 8-decimal (the Bitcoin model): 21,000,000 WIT = 21_000_000e8 = 2.1e15 raw
-///         units. This matters: a sentinel-2 mint carries the amount as a u64 in the pool's proof
-///         (OP_SURPLUS_DRAW reads `amount: u64`), so every value this contract authorizes MUST fit in
-///         u64 (< 2^64 ≈ 1.8446e19). 2.1e15 fits with headroom; an 18-decimal supply (2.1e25) would
-///         not, and would be permanently unmintable. The constructor and claims reject anything > u64.
-///
-///         Design (contracts/WITNESS-SPEC.md, rev 2 — AMM-native):
-///         - 21,000,000 hard cap, enforced here. minted ≤ HARD_CAP always.
-///         - The MARKET is a confidential WIT/cETH AMM pool (constant-product = the bonding curve).
-///           The pool custodies the ETH; this contract never does.
-///         - This contract mints WIT under the cap, to destinations it authorizes, for two purposes:
-///           the launch SEED (minted to the artist, who seeds the AMM) and the backing-WEIGHTED
-///           AIRDROP (claimed by the backing wallets, released as a DRIP — rising tranches the artist
-///           unlocks as published FDV milestones are hit).
-///         - No sells/positions/liquidations here: WIT is sold on the AMM, not redeemed here.
+///         UNITS. WIT is 8-decimal in-pool (the Bitcoin model): 21,000,000 WIT = 21_000_000e8 =
+///         2.1e15 value units, which fits a u64 (a confidential value is carried as a u64 in the
+///         pool's proofs). The public `Witness` ERC20 is 18-decimal (Tacit's ETH_DECIMALS), so
+///         underlying = value * UNIT_SCALE (1e10). The constructor rejects a supply split that
+///         does not fit u64 or does not sum to exactly the hard cap.
 ///
 ///         SUPPLY & FAIRNESS — what the CONTRACT enforces (ironclad):
-///         - No owner, no admin, no pause, no rescue. There is NO mint() anyone can call. WIT is minted
-///           ONLY by the pool via onCdpMint, only against a pre-authorization this contract set.
-///         - The ONLY two authorizers of supply are authorizeSeed (one-time, exactly SEED_AMOUNT) and
-///           claimAirdrop (amounts proven against AIRDROP_ROOT, capped at AIRDROP_TOTAL). Nothing else.
-///         - minted is public + monotonic + capped; every mint emits Minted. seedAmount + airdropTotal
-///           is checked ≤ HARD_CAP at deploy, so supply is fully accounted for.
+///         - 21,000,000 hard cap, preminted once to this contract; `Witness` itself caps all
+///           further (pool-only) mints. No owner, no admin, no pause, no rescue, no team mint.
+///         - The ONLY two ways supply leaves this contract are authorizeSeed (one-time, exactly
+///           SEED_AMOUNT, to the artist) and claimAirdrop (proven against AIRDROP_ROOT, capped at
+///           AIRDROP_TOTAL in aggregate). Nothing else can move WIT out of here.
+///         - SEED_AMOUNT + AIRDROP_TOTAL == HARD_CAP, checked at deploy. Every WIT is accounted
+///           for: seed + airdrop, nothing stranded, nothing hidden.
 ///
-///         What the contract does NOT enforce — these are the ARTIST'S COMMITMENTS, verifiable on-chain
-///         once done, not guarantees in code (see WITNESS-SPEC.md §11):
-///         - That the SEED is paired 100% into the public WIT/cETH pool and the LP time-locked. The
-///           contract mints the seed to a note the artist controls; pairing + locking are pool-native
-///           steps the artist performs afterward.
-///         - The drip schedule (which FDV unlocks which tranche). advanceAirdrop is artist-only with no
-///           on-chain schedule; if the artist never advances it, the airdrop stays locked.
+///         What the contract does NOT enforce — the ARTIST'S COMMITMENTS, verifiable on-chain once
+///         done, not guarantees in code (see WITNESS-SPEC.md §11):
+///         - That the SEED is wrapped and paired 100% into the WIT/cETH pool and the LP time-locked.
+///           authorizeSeed hands the seed to the artist as the public token; pairing + locking are
+///           pool-native steps the artist performs afterward.
+///         - The drip schedule (which FDV unlocks which tranche). advanceAirdrop is artist-only with
+///           no on-chain schedule; if the artist never advances it, the airdrop stays locked.
 ///
-/// @dev    Mints use the sentinel-2 path: the pool skips the position insert and the guest carries the
-///         destination note LEAF in `rateSnapshot` (keccak(assetId, Cx, Cy, owner)); the guest proves
-///         that leaf opens to exactly `debtValue` (a u64). We bind every mint to a pre-authorization
-///         keyed by that leaf, so a mint can land only where an authorized action named it.
-contract WitnessCurve is ICdpController {
+///         TRUST ASSUMPTION — the pool's lineage steward (a Tacit role, not us) can retire this
+///         pool generation. Claims are atomic wraps, and a pool-minted asset may still be wrapped
+///         in a retired generation, so a retirement does not strand an in-flight claim; but the
+///         WIT/cETH market lives in the active generation. This is a property of Tacit, documented
+///         rather than guarded, since guarding it (reverting on retirement) would itself be able to
+///         brick claims.
+contract WitnessCurve {
     // ───────────────────────── immutables / config ─────────────────────────
 
-    /// @notice The Tacit ConfidentialPool. The only address allowed to call the hooks.
+    /// @notice The Tacit ConfidentialPool.
     address public immutable POOL;
 
     /// @notice Launch + airdrop authorizer and seed recipient (artist/treasury).
     address public immutable ARTIST;
 
-    /// @notice Backing-weighted airdrop merkle root. Leaf = keccak(bytes.concat(keccak(abi.encode(wallet, allocation)))).
+    /// @notice Backing-weighted airdrop merkle root.
+    ///         Leaf = keccak(bytes.concat(keccak(abi.encode(wallet, allocation)))); allocation in 8-dec value units.
     bytes32 public immutable AIRDROP_ROOT;
 
-    uint256 public constant HARD_CAP = 21_000_000e8; // 2.1e15 raw units (8 decimals); < type(uint64).max
+    /// @notice The capped WIT ERC20 this contract deploys and premints to itself.
+    Witness public immutable TOKEN;
 
-    /// @notice WIT minted once to seed the AMM (≤ type(uint64).max).
+    /// @notice WIT's registered pool asset id (from registerMinted). The id the WIT/cETH pair uses.
+    bytes32 public immutable ASSET_ID;
+
+    uint8 internal constant TACIT_DECIMALS = 8; // in-pool granularity (u64-safe)
+    uint256 internal constant UNIT_SCALE = 1e10; // 10^(18-8): underlying = value * UNIT_SCALE
+    uint256 public constant HARD_CAP = 21_000_000e8; // 2.1e15 value units; < type(uint64).max
+    uint256 internal constant U64_MAX = type(uint64).max;
+
+    /// @notice WIT released once to seed the AMM (8-dec value units; ≤ u64).
     uint256 public immutable SEED_AMOUNT;
 
-    /// @notice Sum of all airdrop allocations committed by AIRDROP_ROOT (≤ type(uint64).max). Claims
-    ///         in aggregate can never exceed this; SEED_AMOUNT + AIRDROP_TOTAL ≤ HARD_CAP.
+    /// @notice Sum of all airdrop allocations committed by AIRDROP_ROOT (8-dec value units; ≤ u64).
     uint256 public immutable AIRDROP_TOTAL;
-
-    bytes32 internal constant SENTINEL_SURPLUS = bytes32(uint256(2)); // dest-bound mint path
-    uint256 internal constant U64_MAX = type(uint64).max; // a sentinel-2 mint amount is a u64 in the pool
 
     // ───────────────────────── state ─────────────────────────
 
-    uint256 public minted; // total WIT minted; every path keeps this ≤ HARD_CAP
-    bool public seeded; // the one-time seed authorization has been issued
-    bytes32 public seedDest; // the seed's destination leaf (re-bindable until it is minted)
+    bool public seeded; // the one-time seed release has happened
     uint256 public unlockedBps; // airdrop drip: bps of each allocation currently claimable (0..10000), monotonic up
-    uint256 public airdropAuthorized; // running sum of authorized claim amounts; ≤ AIRDROP_TOTAL
-    mapping(address => uint256) public claimed; // airdrop: cumulative WIT authorized to this wallet
-    mapping(bytes32 => uint256) public pendingMint; // destLeaf => exact WIT amount authorized to mint there
-    mapping(bytes32 => bool) public usedDest; // destLeaf ever authorized — permanent, never reusable
+    uint256 public airdropAuthorized; // running sum of claimed amounts; ≤ AIRDROP_TOTAL
+    mapping(address => uint256) public claimed; // airdrop: cumulative WIT claimed by this wallet (one leaf per wallet)
 
     // ───────────────────────── errors / events ─────────────────────────
 
-    error OnlyPool();
-    error OnlyArtist();
+    error ZeroAddress();
     error ZeroAmount();
     error AboveU64();
-    error HardCapExceeded();
+    error SupplyNotExact();
+    error OnlyArtist();
     error AlreadySeeded();
     error NotSeeded();
-    error SeedAlreadyMinted();
     error NothingToClaim();
     error AmountMismatch();
     error AirdropExhausted();
     error BadBps();
     error BadProof();
-    error SlotOccupied();
-    error WrongSentinel();
-    error Unauthorized();
-    error PoolRetired();
-    error NoSells();
-    error NoTopups();
-    error NotLiquidatable();
+    error TransferFailed();
 
-    event SeedAuthorized(uint256 amount, bytes32 destLeaf);
-    event SeedReauthorized(bytes32 oldLeaf, bytes32 newLeaf);
-    event ClaimAuthorized(address indexed wallet, uint256 amount, bytes32 destLeaf);
+    event SeedReleased(address indexed artist, uint256 amount);
     event AirdropAdvanced(uint256 unlockedBps);
-    event Minted(bytes32 indexed destLeaf, uint256 amount, uint256 totalMinted);
+    event Claimed(address indexed wallet, uint256 amount, bytes32 commit);
 
     // ───────────────────────── construction ─────────────────────────
 
+    /// @param pool         the ConfidentialPool.
+    /// @param artist       seed recipient + drip authorizer.
+    /// @param airdropRoot  backing-weighted merkle root (8-dec allocations).
+    /// @param seedAmount   seed, 8-dec value units.
+    /// @param airdropTotal airdrop total, 8-dec value units. seedAmount + airdropTotal MUST == HARD_CAP.
     constructor(address pool, address artist, bytes32 airdropRoot, uint256 seedAmount, uint256 airdropTotal) {
-        if (pool == address(0) || artist == address(0)) revert ZeroAmount();
+        if (pool == address(0) || artist == address(0)) revert ZeroAddress();
         if (seedAmount == 0) revert ZeroAmount();
         if (seedAmount > U64_MAX || airdropTotal > U64_MAX) revert AboveU64();
-        if (seedAmount + airdropTotal > HARD_CAP) revert HardCapExceeded();
+        if (seedAmount + airdropTotal != HARD_CAP) revert SupplyNotExact(); // all 21M accounted for, nothing stranded
         POOL = pool;
         ARTIST = artist;
         AIRDROP_ROOT = airdropRoot;
         SEED_AMOUNT = seedAmount;
         AIRDROP_TOTAL = airdropTotal;
-    }
 
-    modifier onlyPool() {
-        if (msg.sender != POOL) revert OnlyPool();
-        _;
+        // Deploy the capped WIT ERC20: premints the full 21,000,000 to THIS contract, MINTER = pool.
+        Witness token = new Witness(pool, address(this));
+        TOKEN = token;
+        // Register WIT as a pool-minted canonical asset. THIS is what makes the WIT/cETH pair possible:
+        // the pair needs both sides registered, and this registers WIT (cETH is already pool-native).
+        ASSET_ID = IConfidentialPool(pool).registerMinted(address(token), "WITNESS", "WIT", TACIT_DECIMALS);
     }
 
     modifier onlyArtist() {
@@ -133,64 +148,36 @@ contract WitnessCurve is ICdpController {
         _;
     }
 
-    /// @dev Revert entitlement-consuming calls once the pool generation is retired (a retired pool bars
-    ///      sentinel-2 mints, so the authorization could never be minted). Fail-open if the pool has no
-    ///      successor() function, so a pool without the generation primitive is not bricked.
-    modifier poolLive() {
-        (bool ok, bytes memory ret) = POOL.staticcall(abi.encodeWithSignature("successor()"));
-        if (ok && ret.length >= 32 && abi.decode(ret, (address)) != address(0)) revert PoolRetired();
-        _;
+    // ───────────────────────── views ─────────────────────────
+
+    /// @notice Maximum WIT that can ever exist, in 8-dec value units.
+    function maxSupply() external pure returns (uint256) {
+        return HARD_CAP;
     }
 
-    // ───────────────────────── identity / views ─────────────────────────
-
-    /// @notice This controller's own pool asset id — the WIT token. We are its only minter.
-    function assetId() public view returns (bytes32) {
-        return keccak256(abi.encodePacked("tacit-cdp-debt-v1", address(this)));
+    /// @notice WIT still held here, undistributed, in 8-dec value units. Exact: no path over-reports.
+    function undistributed() external view returns (uint256) {
+        return IWitnessToken(address(TOKEN)).balanceOf(address(this)) / UNIT_SCALE;
     }
 
-    /// @notice WIT left unminted under the hard cap.
-    function remainingCap() external view returns (uint256) {
-        return HARD_CAP - minted;
-    }
+    // ───────────────────────── seed ─────────────────────────
 
-    // ───────────────────────── seed (off the pool) ─────────────────────────
-
-    /// @notice One-time: authorize the launch seed to be minted to `destLeaf` (the artist's note leaf),
-    ///         which the artist then pairs with cETH to seed the WIT/cETH AMM pool.
-    /// @param  destLeaf the destination note LEAF keccak(assetId(), Cx, Cy, owner) that opens to exactly
-    ///         SEED_AMOUNT. Use reauthorizeSeed to correct it while it is still unminted.
-    function authorizeSeed(bytes32 destLeaf) external onlyArtist poolLive {
+    /// @notice One-time: release the launch seed to the artist as the public WIT token. The artist
+    ///         wraps it into a confidential note, pairs it 100% into the WIT/cETH pool, and time-locks
+    ///         the LP (artist commitments; see spec §11). Must happen before the airdrop can advance,
+    ///         so the seed is reserved before any claim.
+    function authorizeSeed() external onlyArtist {
         if (seeded) revert AlreadySeeded();
-        if (destLeaf == bytes32(0)) revert ZeroAmount();
-        if (usedDest[destLeaf]) revert SlotOccupied();
         seeded = true;
-        seedDest = destLeaf;
-        usedDest[destLeaf] = true;
-        pendingMint[destLeaf] = SEED_AMOUNT;
-        emit SeedAuthorized(SEED_AMOUNT, destLeaf);
+        if (!IWitnessToken(address(TOKEN)).transfer(ARTIST, SEED_AMOUNT * UNIT_SCALE)) revert TransferFailed();
+        emit SeedReleased(ARTIST, SEED_AMOUNT);
     }
 
-    /// @notice Re-bind the still-unminted seed to a fresh note leaf (fixes a mistyped or unprovable seed
-    ///         destination). Artist-only. The old leaf is retired for good and can never be reused.
-    function reauthorizeSeed(bytes32 newLeaf) external onlyArtist poolLive {
-        if (!seeded) revert NotSeeded();
-        bytes32 old = seedDest;
-        if (pendingMint[old] != SEED_AMOUNT) revert SeedAlreadyMinted();
-        if (newLeaf == bytes32(0)) revert ZeroAmount();
-        if (usedDest[newLeaf]) revert SlotOccupied();
-        pendingMint[old] = 0; // usedDest[old] stays true — no reuse
-        seedDest = newLeaf;
-        usedDest[newLeaf] = true;
-        pendingMint[newLeaf] = SEED_AMOUNT;
-        emit SeedReauthorized(old, newLeaf);
-    }
+    // ───────────────────────── airdrop drip ─────────────────────────
 
-    // ───────────────────────── airdrop drip (off the pool) ─────────────────────────
-
-    /// @notice Advance the airdrop drip. Raises the claimable fraction of every allocation monotonically
-    ///         (basis points, up to 100%), as published FDV milestones are hit. Requires the seed to be
-    ///         authorized first, so the seed destination is reserved before any claim can be made.
+    /// @notice Advance the airdrop drip. Raises the claimable fraction of every allocation
+    ///         monotonically (bps, up to 100%) as published FDV milestones are hit. Requires the
+    ///         seed released first.
     function advanceAirdrop(uint256 newBps) external onlyArtist {
         if (!seeded) revert NotSeeded();
         if (newBps <= unlockedBps || newBps > 10_000) revert BadBps();
@@ -198,22 +185,23 @@ contract WitnessCurve is ICdpController {
         emit AirdropAdvanced(newBps);
     }
 
-    /// @notice Claim a backing-weighted airdrop tranche. Prove membership of (msg.sender, allocation) in
-    ///         AIRDROP_ROOT, then authorize a mint of exactly `amount` to `destLeaf`.
-    /// @param  allocation the FULL leaf allocation (what the proof is over).
-    /// @param  amount     exactly what the caller's destination note commits to — must be > 0 and ≤ the
-    ///         currently-claimable remainder. The caller passes the amount (rather than the contract
-    ///         deriving it) so that an advanceAirdrop landing first cannot strand the note: the note is
-    ///         always bound to the value it was built for. Claim the rest later with a fresh note.
-    /// @param  destLeaf   a fresh destination note leaf (never previously authorized).
-    function claimAirdrop(bytes32[] calldata proof, uint256 allocation, uint256 amount, bytes32 destLeaf)
+    /// @notice Claim a backing-weighted airdrop tranche DIRECTLY into a confidential note. Prove
+    ///         membership of (msg.sender, allocation) in AIRDROP_ROOT, then the contract wraps
+    ///         exactly `amount` WIT into a note bound to `commit`. The claimant never holds the
+    ///         public token — the claim lands as a private note they settle.
+    /// @param  allocation the FULL leaf allocation (what the proof is over), 8-dec value units.
+    /// @param  amount     exactly what the claimant's note commits to: > 0 and ≤ the currently
+    ///         claimable remainder. The caller passes it (rather than the contract deriving it) so a
+    ///         drip advance landing first cannot strand the note — it is always bound to the value it
+    ///         was built for. Claim the rest later with a fresh note.
+    /// @param  commit     the note commitment keccak(Cx‖Cy‖owner), built by the claimant from a note
+    ///         they control. The wrap creates a deposit the claimant then settles into that note.
+    function claimAirdrop(bytes32[] calldata proof, uint256 allocation, uint256 amount, bytes32 commit)
         external
-        poolLive
     {
-        if (allocation == 0 || amount == 0 || destLeaf == bytes32(0)) revert ZeroAmount();
+        if (allocation == 0 || amount == 0 || commit == bytes32(0)) revert ZeroAmount();
         bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(msg.sender, allocation))));
         if (!MerkleProofLib.verifyCalldata(proof, AIRDROP_ROOT, leaf)) revert BadProof();
-        if (usedDest[destLeaf]) revert SlotOccupied();
         uint256 unlocked = (allocation * unlockedBps) / 10_000;
         uint256 taken = claimed[msg.sender];
         if (unlocked <= taken) revert NothingToClaim(); // underflow-safe; also covers unlockedBps == 0
@@ -221,50 +209,8 @@ contract WitnessCurve is ICdpController {
         if (airdropAuthorized + amount > AIRDROP_TOTAL) revert AirdropExhausted();
         claimed[msg.sender] = taken + amount;
         airdropAuthorized += amount;
-        usedDest[destLeaf] = true;
-        pendingMint[destLeaf] = amount;
-        emit ClaimAuthorized(msg.sender, amount, destLeaf);
-    }
-
-    // ───────────────────────── CDP hooks ─────────────────────────
-
-    /// @inheritdoc ICdpController
-    /// @dev Accept ONLY a sentinel-2 dest-bound mint that matches a pending authorization. The guest
-    ///      carries the destination note leaf in `rateSnapshot` and proves it opens to `debtValue` (a
-    ///      u64). We require an exact pending amount for it, enforce the cap, and consume it one-shot;
-    ///      the destination stays in `usedDest` so it can never be authorized again.
-    function onCdpMint(CdpLeg[] calldata, uint256 debtValue, bytes32 positionLeaf, uint256 rateSnapshot)
-        external
-        onlyPool
-    {
-        if (positionLeaf != SENTINEL_SURPLUS) revert WrongSentinel();
-        if (debtValue == 0) revert ZeroAmount();
-        bytes32 dest = bytes32(rateSnapshot);
-        if (pendingMint[dest] != debtValue) revert Unauthorized();
-        uint256 m = minted + debtValue;
-        if (m > HARD_CAP) revert HardCapExceeded();
-        delete pendingMint[dest]; // usedDest[dest] stays true — never reusable
-        minted = m;
-        emit Minted(dest, debtValue, m);
-    }
-
-    /// @inheritdoc ICdpController
-    /// @dev No redemption here — WIT is sold on the AMM, never closed against this contract.
-    function onCdpClose(uint256, uint256, uint256, CdpLeg[] calldata, bytes32) external view onlyPool {
-        revert NoSells();
-    }
-
-    /// @inheritdoc ICdpController
-    function onCdpLiquidate(CdpLeg[] calldata, uint256, uint256, uint256, bytes32) external view onlyPool {
-        revert NotLiquidatable();
-    }
-
-    /// @inheritdoc ICdpController
-    function onCdpTopup(CdpLeg[] calldata, CdpLeg[] calldata, uint256, uint256, bytes32, bytes32)
-        external
-        view
-        onlyPool
-    {
-        revert NoTopups();
+        // Burn `amount` of WIT held here into a confidential note bound to the claimant's commit.
+        IConfidentialPool(POOL).wrap(ASSET_ID, amount * UNIT_SCALE, commit);
+        emit Claimed(msg.sender, amount, commit);
     }
 }
