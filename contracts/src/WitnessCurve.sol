@@ -229,9 +229,12 @@ contract WitnessCurve {
         external
     {
         if (allocation == 0 || amount == 0 || commit == bytes32(0)) revert ZeroAmount();
-        // A single allocation can never exceed the whole airdrop. A tree committed in the wrong units
-        // (e.g. 18-dec rather than 8-dec, 1e10x too large) fails CLOSED here, instead of letting the first
-        // claimant drain the entire airdrop at a 1-bps tranche.
+        // Cheap upper bound: no single allocation can exceed the whole airdrop, so a grossly over-scaled
+        // leaf (e.g. an 18-dec allocation, 1e10x too large) reverts here instead of draining the airdrop at
+        // a 1-bps tranche. This bounds ONE leaf only -- it does NOT prove the tree is correctly scaled: a
+        // k-times tree can still leave every leaf <= AIRDROP_TOTAL claimable at k times its share. That the
+        // committed leaves are 8-dec and sum to exactly AIRDROP_TOTAL is guaranteed off-chain, by pinning
+        // EXPECTED_ROOT in the deploy script and the root/sum verification test (test_committed_root_*).
         if (allocation > AIRDROP_TOTAL) revert AllocationTooLarge();
         bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(index, msg.sender, allocation))));
         if (!MerkleProofLib.verifyCalldata(proof, AIRDROP_ROOT, leaf)) revert BadProof();

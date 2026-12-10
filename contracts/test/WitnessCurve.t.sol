@@ -441,11 +441,52 @@ contract WitnessCurveTest is Test {
     }
 
     /// C-guard: a single allocation larger than the whole airdrop (e.g. a wrong-units 18-dec tree, 1e10x
-    /// too large) fails CLOSED with AllocationTooLarge, before any proof check.
+    /// too large) reverts with AllocationTooLarge, before any proof check. NOTE: this bounds ONE leaf; it
+    /// does not prove the whole tree is correctly scaled (see the deploy-time root pin + the claimAirdrop
+    /// comment). A k-times tree with every leaf <= AIRDROP_TOTAL is NOT caught here.
     function test_claim_rejects_allocation_above_total() public {
         vm.prank(alice);
         vm.expectRevert(WitnessCurve.AllocationTooLarge.selector);
         wit.claimAirdrop(_proof(bobLeaf), 0, AIRDROP_TOTAL + 1, 1, keccak256("big"));
+    }
+
+    /// #7 boundary: a one-recipient tree whose only leaf allocation EQUALS AIRDROP_TOTAL must be claimable.
+    /// Single-leaf tree -> root == leaf, empty proof. Pins the guard as strict `>`: a `>=` mutant that would
+    /// permanently brick such a tree fails this test.
+    function test_claim_accepts_allocation_equal_total() public {
+        uint256 total = 3_150_000e8;
+        bytes32 leaf = _leaf(0, alice, total);
+        WitnessCurve c = new WitnessCurve(address(pool), artist, leaf, HARD_CAP - total, total);
+        vm.startPrank(artist);
+        c.authorizeSeed();
+        c.advanceAirdrop(10_000);
+        vm.stopPrank();
+        bytes32[] memory empty = new bytes32[](0);
+        vm.prank(alice);
+        c.claimAirdrop(empty, 0, total, total, keccak256("whole"));
+        assertEq(c.airdropAuthorized(), total, "allocation == AIRDROP_TOTAL is claimable");
+        assertEq(c.undistributed(), 0, "whole airdrop released, nothing stranded");
+    }
+
+    /// #7 rounding: unlocked = allocation * bps / 10_000 rounds DOWN. The real sample leaf at 1 bps unlocks
+    /// exactly floor(979253705957 / 10_000) = 97925370; one unit more reverts AmountMismatch. A round-up
+    /// mutant (which would let dust leaves over-claim) fails this test.
+    function test_drip_rounds_down() public {
+        uint256 alloc = 979253705957; // non-round real leaf
+        bytes32 leaf = _leaf(0, alice, alloc);
+        WitnessCurve c = new WitnessCurve(address(pool), artist, leaf, HARD_CAP - alloc, alloc);
+        vm.startPrank(artist);
+        c.authorizeSeed();
+        c.advanceAirdrop(1); // 1 bps
+        vm.stopPrank();
+        bytes32[] memory empty = new bytes32[](0);
+        uint256 floorUnlock = alloc / 10_000; // 97925370
+        vm.prank(alice);
+        vm.expectRevert(WitnessCurve.AmountMismatch.selector);
+        c.claimAirdrop(empty, 0, alloc, floorUnlock + 1, keccak256("over")); // one above floor is not unlocked
+        vm.prank(alice);
+        c.claimAirdrop(empty, 0, alloc, floorUnlock, keccak256("exact")); // the floor claims exactly
+        assertEq(c.airdropAuthorized(), floorUnlock, "drip rounds down (97925370), not up");
     }
 
     /// #2: a non-zero airdrop behind a zero root would lock that share forever — rejected at deploy.

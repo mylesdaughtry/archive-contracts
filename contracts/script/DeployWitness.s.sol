@@ -15,9 +15,12 @@ import {Witness} from "../src/Witness.sol";
 ///           POOL          the live ConfidentialPool (pinned to MAINNET_POOL on chain 1)
 ///           ARTIST        seed recipient + drip authorizer (MUST equal the broadcasting wallet)
 ///           AIRDROP_ROOT  backing-weighted merkle root; MUST equal EXPECTED_ROOT (deployments/witness-airdrop-15pct.json)
-///           SKIM_PREFIX   (optional) compressed-pubkey prefix of the fee-skim recipient: 2 or 3
-///           SKIM_X        (optional) the recipient key's 32-byte x (0 < x < p). NEVER (0x00, 0x0).
-///           PRIVATE_KEY   deployer key (or use --ledger / --account)
+///           SKIM_PREFIX   compressed-pubkey prefix of the fee-skim recipient: 2 or 3 (REQUIRED on chain 1)
+///           SKIM_X        the recipient key's 32-byte x: 0 < x < p AND on secp256k1 (REQUIRED on chain 1)
+///
+///         Signing: pass the broadcasting wallet with --ledger / --account <name> / --private-key. The
+///         script never reads a raw key from the environment; vm.startBroadcast() uses the forge signer,
+///         and that wallet MUST equal ARTIST (checked below).
 ///
 ///         Launch split (8-dec value units): SEED 17,850,000 (85%), AIRDROP 3,150,000 (15%); sum == CAP.
 ///
@@ -88,21 +91,52 @@ contract DeployWitness is Script {
         console2.logBytes32(assetId);
     }
 
-    /// @dev If a skim recipient is configured, require it to be a syntactically valid compressed pubkey
-    ///      (prefix 2 or 3, 0 < x < p) so the (0x00, 0x0) placeholder can never ship. The guest does the full
-    ///      on-curve check; this catches the obvious dead key and echoes the exact createPair call to run.
+    /// @dev Preflight the fee-skim recipient the ARTIST will pass to createPair off-script. This script does
+    ///      NOT create the pair (that needs a confidential-AMM client); the value is validated here only so a
+    ///      dead key is caught before the artist copies SKIM_X into that client. On chain 1 the recipient is
+    ///      REQUIRED and fully checked: prefix in {2,3}, 0 < x < p, AND x on secp256k1 (x^3 + 7 is a QR mod p).
+    ///      The last is what re-audit item A was meant to catch -- without it, half of all 32-byte x values
+    ///      (e.g. x = 5) pass though no compressed pubkey has that x, leaving an unfundable skim slot.
     function _checkSkimRecipient() internal view {
         uint256 prefix = vm.envOr("SKIM_PREFIX", uint256(0));
         bytes32 x = vm.envOr("SKIM_X", bytes32(0));
         if (prefix == 0 && x == bytes32(0)) {
-            console2.log("SKIM recipient not set: pass SKIM_PREFIX (2|3) + SKIM_X before creating the pair.");
-            console2.log("The launch pair MUST NOT use (0x00, 0x0) -- that slot is unfundable (re-audit A).");
+            // On mainnet the key must be pinned at deploy time: no silent pass for the (0x00, 0x0) placeholder.
+            require(block.chainid != 1, "SKIM recipient required on mainnet: set SKIM_PREFIX (2|3) + SKIM_X");
+            console2.log("SKIM recipient not set (non-mainnet run): pass SKIM_PREFIX (2|3) + SKIM_X for launch.");
             return;
         }
         require(prefix == 2 || prefix == 3, "SKIM_PREFIX must be 2 or 3");
         uint256 xi = uint256(x);
         require(xi != 0 && xi < SECP256K1_P, "SKIM_X not in (0, p)");
-        console2.log("Launch pair: createPair(ASSET_ID, cETH, 200, SKIM_PREFIX, SKIM_X, 5000). Recipient x:");
+        require(_onCurve(xi), "SKIM_X not on secp256k1 (no compressed pubkey has this x)");
+        console2.log("Skim recipient preflight OK (artist runs createPair off-script). Prefix / x:");
+        console2.log(prefix);
         console2.logBytes32(x);
+    }
+
+    /// @dev True iff `x` is the x-coordinate of a point on secp256k1, i.e. x^3 + 7 is a quadratic residue
+    ///      mod p. Euler's criterion: rhs is a QR iff rhs^((p-1)/2) == 1 (mod p). Uses the 0x05 modexp
+    ///      precompile. rhs == 0 is rejected (y == 0 is not a valid compressed pubkey).
+    function _onCurve(uint256 x) internal view returns (bool) {
+        uint256 p = SECP256K1_P;
+        uint256 rhs = addmod(mulmod(mulmod(x, x, p), x, p), 7, p); // x^3 + 7 mod p
+        if (rhs == 0) return false;
+        return _modexp(rhs, (p - 1) / 2, p) == 1;
+    }
+
+    /// @dev base^e mod m via the EIP-198 modexp precompile (0x05), all operands 32 bytes.
+    function _modexp(uint256 base, uint256 e, uint256 m) internal view returns (uint256 result) {
+        assembly {
+            let fmp := mload(0x40)
+            mstore(fmp, 0x20) // length of base
+            mstore(add(fmp, 0x20), 0x20) // length of exponent
+            mstore(add(fmp, 0x40), 0x20) // length of modulus
+            mstore(add(fmp, 0x60), base)
+            mstore(add(fmp, 0x80), e)
+            mstore(add(fmp, 0xa0), m)
+            if iszero(staticcall(gas(), 0x05, fmp, 0xc0, fmp, 0x20)) { revert(0, 0) }
+            result := mload(fmp)
+        }
     }
 }
