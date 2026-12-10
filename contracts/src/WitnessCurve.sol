@@ -80,7 +80,9 @@ contract WitnessCurve {
     address public immutable ARTIST;
 
     /// @notice Backing-weighted airdrop merkle root.
-    ///         Leaf = keccak(bytes.concat(keccak(abi.encode(wallet, allocation)))); allocation in 8-dec value units.
+    ///         Leaf = keccak(bytes.concat(keccak(abi.encode(index, wallet, allocation)))); allocation in 8-dec
+    ///         value units. The per-leaf `index` makes every entry a distinct hash, so one wallet may hold
+    ///         several leaves (even with identical allocations) and each drips independently.
     bytes32 public immutable AIRDROP_ROOT;
 
     /// @notice The capped WIT ERC20 this contract deploys and premints to itself.
@@ -106,7 +108,8 @@ contract WitnessCurve {
     uint256 public unlockedBps; // airdrop drip: bps of each allocation currently claimable (0..10000), monotonic up
     uint256 public airdropAuthorized; // running sum of claimed amounts; ≤ AIRDROP_TOTAL
     mapping(bytes32 => uint256) public claimed; // airdrop: cumulative WIT claimed against each merkle LEAF
-        // (keyed by leaf, not wallet, so a wallet that holds two backing leaves drips both independently)
+        // (keyed by leaf; the leaf carries a per-entry index, so even two identical (wallet, allocation)
+        //  rows hash to distinct leaves and each drips in full — no collision strands an allocation)
 
     // ───────────────────────── errors / events ─────────────────────────
 
@@ -122,6 +125,7 @@ contract WitnessCurve {
     error NothingToClaim();
     error AmountMismatch();
     error AirdropExhausted();
+    error AllocationTooLarge();
     error BadBps();
     error BadProof();
     error TransferFailed();
@@ -209,9 +213,11 @@ contract WitnessCurve {
     }
 
     /// @notice Claim a backing-weighted airdrop tranche DIRECTLY into a confidential note. Prove
-    ///         membership of (msg.sender, allocation) in AIRDROP_ROOT, then the contract wraps
+    ///         membership of (index, msg.sender, allocation) in AIRDROP_ROOT, then the contract wraps
     ///         exactly `amount` WIT into a note bound to `commit`. The claimant never holds the
     ///         public token — the claim lands as a private note they settle.
+    /// @param  index      the leaf's position in the airdrop tree. Part of the leaf preimage, so every
+    ///         entry is a distinct leaf — a wallet may hold multiple leaves, even with equal allocations.
     /// @param  allocation the FULL leaf allocation (what the proof is over), 8-dec value units.
     /// @param  amount     exactly what the claimant's note commits to: > 0 and ≤ the currently
     ///         claimable remainder. The caller passes it (rather than the contract deriving it) so a
@@ -219,14 +225,18 @@ contract WitnessCurve {
     ///         was built for. Claim the rest later with a fresh note.
     /// @param  commit     the note commitment keccak(Cx‖Cy‖owner), built by the claimant from a note
     ///         they control. The wrap creates a deposit the claimant then settles into that note.
-    function claimAirdrop(bytes32[] calldata proof, uint256 allocation, uint256 amount, bytes32 commit)
+    function claimAirdrop(bytes32[] calldata proof, uint256 index, uint256 allocation, uint256 amount, bytes32 commit)
         external
     {
         if (allocation == 0 || amount == 0 || commit == bytes32(0)) revert ZeroAmount();
-        bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(msg.sender, allocation))));
+        // A single allocation can never exceed the whole airdrop. A tree committed in the wrong units
+        // (e.g. 18-dec rather than 8-dec, 1e10x too large) fails CLOSED here, instead of letting the first
+        // claimant drain the entire airdrop at a 1-bps tranche.
+        if (allocation > AIRDROP_TOTAL) revert AllocationTooLarge();
+        bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(index, msg.sender, allocation))));
         if (!MerkleProofLib.verifyCalldata(proof, AIRDROP_ROOT, leaf)) revert BadProof();
         uint256 unlocked = (allocation * unlockedBps) / 10_000;
-        uint256 taken = claimed[leaf]; // per-leaf: a wallet with two leaves claims both in full
+        uint256 taken = claimed[leaf]; // per-leaf (index-distinct): each tree entry drips independently
         if (unlocked <= taken) revert NothingToClaim(); // underflow-safe; also covers unlockedBps == 0
         if (amount > unlocked - taken) revert AmountMismatch(); // may claim ≤ the unlocked remainder
         if (airdropAuthorized + amount > AIRDROP_TOTAL) revert AirdropExhausted();

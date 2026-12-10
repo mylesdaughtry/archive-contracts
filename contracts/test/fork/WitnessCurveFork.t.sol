@@ -21,6 +21,11 @@ contract WitnessCurveForkTest is Test {
     bytes32 constant CETH = 0x3cba71e1114af183cdeacc6b8457a474d17529fd28704480ca799d0d03126f34;
     uint256 constant DEFAULT_FORK_BLOCK = 26_529_800;
     uint256 constant UNIT = 1e10;
+    // A VALID compressed secp256k1 skim recipient (the generator point G: prefix 0x02 + G.x), standing in
+    // for the real Archive/rev key supplied at deploy. NOT the zero key (0x00, 0x0), which is off-curve and
+    // leaves the pool unfundable — the whole point of re-audit finding A.
+    uint8 constant RCPT_PREFIX = 2;
+    bytes32 constant RCPT_X = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798;
 
     bool forked;
     WitnessCurve wit;
@@ -42,8 +47,8 @@ contract WitnessCurveForkTest is Test {
         _;
     }
 
-    function _leaf(address w, uint256 a) internal pure returns (bytes32) {
-        return keccak256(bytes.concat(keccak256(abi.encode(w, a))));
+    function _leaf(uint256 i, address w, uint256 a) internal pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(i, w, a))));
     }
 
     function _pairH(bytes32 x, bytes32 y) internal pure returns (bytes32) {
@@ -61,8 +66,8 @@ contract WitnessCurveForkTest is Test {
         vm.createSelectFork(rpc, vm.envOr("FORK_BLOCK", DEFAULT_FORK_BLOCK));
         forked = true;
 
-        aliceLeaf = _leaf(alice, aliceAlloc);
-        bobLeaf = _leaf(bob, 2_000e8);
+        aliceLeaf = _leaf(0, alice, aliceAlloc);
+        bobLeaf = _leaf(1, bob, 2_000e8);
         root = _pairH(aliceLeaf, bobLeaf);
         wit = new WitnessCurve(address(POOL), artist, root, SEED, AIRDROP_TOTAL);
         token = wit.TOKEN();
@@ -88,7 +93,7 @@ contract WitnessCurveForkTest is Test {
         bytes32 counterId = POOL.registerMinted(address(counter), "COUNTER", "CTR", 8);
 
         // createPair over (WIT, counter) — the exact call the audit said reverts NotRegistered for WIT.
-        bytes32 poolId = POOL.createPair(wit.ASSET_ID(), counterId, 200, 0, bytes32(0), 5000);
+        bytes32 poolId = POOL.createPair(wit.ASSET_ID(), counterId, 200, RCPT_PREFIX, RCPT_X, 5000);
         assertTrue(poolId != bytes32(0), "WIT/counter confidential AMM slot created");
         console2.log("WIT market poolId created on the live pool");
     }
@@ -99,8 +104,14 @@ contract WitnessCurveForkTest is Test {
     function test_fork_WIT_cETH_pair_created() public onlyFork {
         (bool cethRegistered,,,,,) = POOL.assets(CETH);
         assertTrue(cethRegistered, "cETH registered on the live pool");
-        bytes32 poolId = POOL.createPair(wit.ASSET_ID(), CETH, 200, 0, bytes32(0), 5000);
+        // Launch pair at the 2% / 50%-skim tier with a REAL recipient key (re-audit finding A). The
+        // production key is supplied at deploy; here we assert the pair keys to a valid recipient.
+        bytes32 poolId = POOL.createPair(wit.ASSET_ID(), CETH, 200, RCPT_PREFIX, RCPT_X, 5000);
         assertTrue(poolId != bytes32(0), "WIT/cETH confidential AMM slot created at the launch fee tier");
+        // The dead zero-recipient slot the earlier config used is a DIFFERENT pool id: the recipient binds
+        // the pool identity, so the real-key slot is the one the launch must create (not (0x00, 0x0)).
+        bytes32 deadId = POOL.createPair(wit.ASSET_ID(), CETH, 200, 0, bytes32(0), 5000);
+        assertTrue(deadId != poolId, "real-recipient slot is distinct from the dead zero-recipient slot");
     }
 
     // ───────────── seed ─────────────
@@ -126,7 +137,7 @@ contract WitnessCurveForkTest is Test {
         uint256 before = token.balanceOf(address(wit));
         bytes32 commit = keccak256("alice-wit-note");
         vm.prank(alice);
-        wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, aliceAlloc, commit);
+        wit.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, aliceAlloc, commit);
 
         assertEq(wit.claimed(aliceLeaf), aliceAlloc, "claim recorded");
         assertEq(token.balanceOf(address(wit)), before - aliceAlloc * UNIT, "WIT wrapped (burned) into a note");
@@ -140,6 +151,6 @@ contract WitnessCurveForkTest is Test {
         vm.stopPrank();
         vm.prank(address(0xDEAD));
         vm.expectRevert(WitnessCurve.BadProof.selector);
-        wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, aliceAlloc, keccak256("ghost"));
+        wit.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, aliceAlloc, keccak256("ghost"));
     }
 }

@@ -98,8 +98,8 @@ contract WitnessCurveTest is Test {
     bytes32 bobLeaf;
     bytes32 root;
 
-    function _leaf(address w, uint256 a) internal pure returns (bytes32) {
-        return keccak256(bytes.concat(keccak256(abi.encode(w, a))));
+    function _leaf(uint256 i, address w, uint256 a) internal pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(i, w, a))));
     }
 
     function _pair(bytes32 x, bytes32 y) internal pure returns (bytes32) {
@@ -116,8 +116,8 @@ contract WitnessCurveTest is Test {
     }
 
     function setUp() public {
-        aliceLeaf = _leaf(alice, aliceAlloc);
-        bobLeaf = _leaf(bob, bobAlloc);
+        aliceLeaf = _leaf(0, alice, aliceAlloc);
+        bobLeaf = _leaf(1, bob, bobAlloc);
         root = _pair(aliceLeaf, bobLeaf);
         pool = new MockPool();
         wit = _fresh();
@@ -273,7 +273,7 @@ contract WitnessCurveTest is Test {
         c.authorizeSeed(); // seeded but unlockedBps == 0
         vm.prank(alice);
         vm.expectRevert(WitnessCurve.NothingToClaim.selector);
-        c.claimAirdrop(_proof(bobLeaf), aliceAlloc, 1, keccak256("n"));
+        c.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, 1, keccak256("n"));
     }
 
     function test_drip_tranches_accumulate() public {
@@ -284,18 +284,18 @@ contract WitnessCurveTest is Test {
         vm.stopPrank();
         uint256 t1 = (aliceAlloc * 2_000) / 10_000;
         vm.prank(alice);
-        c.claimAirdrop(_proof(bobLeaf), aliceAlloc, t1, keccak256("t1"));
+        c.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, t1, keccak256("t1"));
         assertEq(c.claimed(aliceLeaf), t1);
         // nothing new until the next tranche
         vm.prank(alice);
         vm.expectRevert(WitnessCurve.NothingToClaim.selector);
-        c.claimAirdrop(_proof(bobLeaf), aliceAlloc, 1, keccak256("t1b"));
+        c.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, 1, keccak256("t1b"));
         // advance to 50% → the additional 30%
         vm.prank(artist);
         c.advanceAirdrop(5_000);
         uint256 t2 = (aliceAlloc * 3_000) / 10_000;
         vm.prank(alice);
-        c.claimAirdrop(_proof(bobLeaf), aliceAlloc, t2, keccak256("t2"));
+        c.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, t2, keccak256("t2"));
         assertEq(c.claimed(aliceLeaf), (aliceAlloc * 5_000) / 10_000);
     }
 
@@ -305,7 +305,7 @@ contract WitnessCurveTest is Test {
         bytes32 commit = keccak256("alice-note");
         uint256 before = token.balanceOf(address(wit));
         vm.prank(alice);
-        wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, aliceAlloc, commit); // 100% unlocked
+        wit.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, aliceAlloc, commit); // 100% unlocked
         assertEq(wit.claimed(aliceLeaf), aliceAlloc);
         assertEq(wit.airdropAuthorized(), aliceAlloc);
         // the contract wrapped exactly amount*UNIT to the claimant's commit, burning its own tokens
@@ -320,26 +320,26 @@ contract WitnessCurveTest is Test {
     function test_claim_bad_proof_wrong_amount() public {
         vm.prank(alice);
         vm.expectRevert(WitnessCurve.BadProof.selector);
-        wit.claimAirdrop(_proof(bobLeaf), aliceAlloc + 1, aliceAlloc, keccak256("n")); // allocation not in the tree
+        wit.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc + 1, aliceAlloc, keccak256("n")); // allocation not in the tree
     }
 
     function test_claim_bad_proof_wrong_sender() public {
         vm.prank(address(0xDEAD));
         vm.expectRevert(WitnessCurve.BadProof.selector);
-        wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, aliceAlloc, keccak256("n"));
+        wit.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, aliceAlloc, keccak256("n"));
     }
 
     function test_claim_amount_cannot_exceed_claimable() public {
         vm.prank(alice);
         vm.expectRevert(WitnessCurve.AmountMismatch.selector);
-        wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, aliceAlloc + 1, keccak256("n")); // amount > unlocked
+        wit.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, aliceAlloc + 1, keccak256("n")); // amount > unlocked
     }
 
     function test_claim_cannot_exceed_unlocked_over_two_calls() public {
         vm.startPrank(alice);
-        wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, aliceAlloc, keccak256("n1")); // takes all 100%
+        wit.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, aliceAlloc, keccak256("n1")); // takes all 100%
         vm.expectRevert(WitnessCurve.NothingToClaim.selector);
-        wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, 1, keccak256("n2"));
+        wit.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, 1, keccak256("n2"));
         vm.stopPrank();
     }
 
@@ -355,7 +355,7 @@ contract WitnessCurveTest is Test {
         vm.prank(artist);
         c.advanceAirdrop(5_000); // next tranche lands before alice's claim executes
         vm.prank(alice);
-        c.claimAirdrop(_proof(bobLeaf), aliceAlloc, built, keccak256("t1"));
+        c.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, built, keccak256("t1"));
         assertEq(c.claimed(aliceLeaf), built, "authorized exactly her note amount, not the new 50%");
     }
 
@@ -369,20 +369,20 @@ contract WitnessCurveTest is Test {
         c.advanceAirdrop(10_000);
         vm.stopPrank();
         vm.prank(alice);
-        c.claimAirdrop(_proof(bobLeaf), aliceAlloc, aliceAlloc, keccak256("a")); // 1000, ok (auth 1000)
+        c.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, aliceAlloc, keccak256("a")); // 1000, ok (auth 1000)
         vm.prank(bob);
         vm.expectRevert(WitnessCurve.AirdropExhausted.selector);
-        c.claimAirdrop(_proof(aliceLeaf), bobAlloc, bobAlloc, keccak256("b")); // 1000+2000 > 2500
+        c.claimAirdrop(_proof(aliceLeaf), 1, bobAlloc, bobAlloc, keccak256("b")); // 1000+2000 > 2500
     }
 
     function test_claim_zero_args_revert() public {
         vm.startPrank(alice);
         vm.expectRevert(WitnessCurve.ZeroAmount.selector);
-        wit.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, keccak256("n"));
+        wit.claimAirdrop(_proof(bobLeaf), 0, 0, aliceAlloc, keccak256("n"));
         vm.expectRevert(WitnessCurve.ZeroAmount.selector);
-        wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, 0, keccak256("n"));
+        wit.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, 0, keccak256("n"));
         vm.expectRevert(WitnessCurve.ZeroAmount.selector);
-        wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, aliceAlloc, bytes32(0));
+        wit.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, aliceAlloc, bytes32(0));
         vm.stopPrank();
     }
 
@@ -392,17 +392,18 @@ contract WitnessCurveTest is Test {
     /// real claim + proof and wraps the exact allocation — proving the off-chain tree builder matches the
     /// contract's leaf convention and that the allocation fits u64.
     function test_real_airdrop_root_accepts_real_claim() public {
-        bytes32 realRoot = 0x09b6e35d86db8308d096a7a02397822752165916c2df6abc634739cee0705f64;
+        bytes32 realRoot = 0x955abdaadfada1b60d5fcaef5c9b39d54cbef50f6d1f719401eddc62ce1851ca;
+        uint256 index = 125;
         address claimant = 0x6609F2e30b6999E88d3767fD5385Ad83757c2E11;
         uint256 alloc = 979253705957; // 8-decimal units, fits u64
         uint256 airdropTotal = 3_150_000e8;
         bytes32[] memory proof = new bytes32[](6);
-        proof[0] = 0xd8c598f065eb6d9d9a25ce9bb127f32f12568b447cb5e45f41685309431f9ac0;
-        proof[1] = 0xdd030084f480d86ddcfe786520b8e54e9e5671962dd6b295c1b857ec952bc31f;
-        proof[2] = 0xa272274a0bf9c31c21f1dacd73e92b80e9e1654fd44cf83c515b2f945b258a7d;
-        proof[3] = 0x758dd74d4e1775c4e19d096d3f601b45b006df9b8479d79c962083af42b7a90d;
-        proof[4] = 0xbfdd7c4fa559fae09be13f0ff3a452dbd10f5010b5522bd0a3edbafbedf5954f;
-        proof[5] = 0xe4576f8e4ed524e7ca1b005fa8d687488a2745fb6a22cdb29ff6a5e08a649c52;
+        proof[0] = 0xe027b67d312921bc4b69913abad26b745472c71b81ff2422779b16a9fc89232c;
+        proof[1] = 0xb02476f25e8341b60adb3129e34b3c84d1854eb7121799308df2db8d541778e1;
+        proof[2] = 0xaf5c7aadd61179cb8c355f8617123c0a72bd6cb6890bd64bfdf1a2ef647fd388;
+        proof[3] = 0x41bfe85d4fcd71bf352aaf68d6a47b1f1e48f5005dba4c9bc976dc760283bca2;
+        proof[4] = 0x2a94d80655fac3a141ef8a4d4eeb11c317d90759f091dbeed2fdcae788a075c8;
+        proof[5] = 0x6bbf361d964d3ef81fae07d40f969040ced705b9a0e55a80fae0983de7a92f09;
 
         WitnessCurve w = new WitnessCurve(address(pool), artist, realRoot, HARD_CAP - airdropTotal, airdropTotal);
         vm.startPrank(artist);
@@ -411,8 +412,8 @@ contract WitnessCurveTest is Test {
         vm.stopPrank();
         bytes32 commit = keccak256("real-airdrop-note");
         vm.prank(claimant);
-        w.claimAirdrop(proof, alloc, alloc, commit);
-        assertEq(w.claimed(_leaf(claimant, alloc)), alloc, "real root + proof accepted");
+        w.claimAirdrop(proof, index, alloc, alloc, commit);
+        assertEq(w.claimed(_leaf(index, claimant, alloc)), alloc, "real root + proof accepted");
         (, uint256 amt,,) = pool.lastWrap();
         assertEq(amt, alloc * UNIT, "wrapped the exact allocation");
         assertLe(alloc, uint256(type(uint64).max));
@@ -420,22 +421,31 @@ contract WitnessCurveTest is Test {
 
     // ───────────── re-audit (ae2f928) low fixes ─────────────
 
-    /// #1: a wallet with TWO leaves in the root can claim both in full (claims are keyed by leaf).
+    /// #1: a wallet with TWO leaves claims both in full — even with IDENTICAL allocations, because the
+    /// per-leaf index makes them distinct hashes (closes the ae2f928 rev-4 equal-allocation collision).
     function test_dup_leaf_both_claimable() public {
-        bytes32 big = _leaf(alice, 100e8);
-        bytes32 small = _leaf(alice, 50e8);
-        uint256 total = 150e8;
-        WitnessCurve c = new WitnessCurve(address(pool), artist, _pair(big, small), HARD_CAP - total, total);
+        bytes32 l0 = _leaf(0, alice, 100e8);
+        bytes32 l1 = _leaf(1, alice, 100e8); // same wallet AND same allocation, distinct index
+        uint256 total = 200e8;
+        WitnessCurve c = new WitnessCurve(address(pool), artist, _pair(l0, l1), HARD_CAP - total, total);
         vm.startPrank(artist);
         c.authorizeSeed();
         c.advanceAirdrop(10_000);
         vm.stopPrank();
         vm.startPrank(alice);
-        c.claimAirdrop(_proof(small), 100e8, 100e8, keccak256("n1"));
-        c.claimAirdrop(_proof(big), 50e8, 50e8, keccak256("n2")); // second leaf, same wallet
+        c.claimAirdrop(_proof(l1), 0, 100e8, 100e8, keccak256("n1"));
+        c.claimAirdrop(_proof(l0), 1, 100e8, 100e8, keccak256("n2")); // second leaf, identical alloc
         vm.stopPrank();
-        assertEq(c.airdropAuthorized(), total, "both committed allocations released");
-        assertEq(c.undistributed(), 0, "nothing stranded");
+        assertEq(c.airdropAuthorized(), total, "both identical allocations released");
+        assertEq(c.undistributed(), 0, "nothing stranded (index makes equal leaves distinct)");
+    }
+
+    /// C-guard: a single allocation larger than the whole airdrop (e.g. a wrong-units 18-dec tree, 1e10x
+    /// too large) fails CLOSED with AllocationTooLarge, before any proof check.
+    function test_claim_rejects_allocation_above_total() public {
+        vm.prank(alice);
+        vm.expectRevert(WitnessCurve.AllocationTooLarge.selector);
+        wit.claimAirdrop(_proof(bobLeaf), 0, AIRDROP_TOTAL + 1, 1, keccak256("big"));
     }
 
     /// #2: a non-zero airdrop behind a zero root would lock that share forever — rejected at deploy.
@@ -455,9 +465,9 @@ contract WitnessCurveTest is Test {
     function test_undistributed_exact_after_donation() public {
         // wit is seeded + fully unlocked in setUp; alice + bob fully claim to empty the airdrop
         vm.prank(alice);
-        wit.claimAirdrop(_proof(bobLeaf), aliceAlloc, aliceAlloc, keccak256("a"));
+        wit.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, aliceAlloc, keccak256("a"));
         vm.prank(bob);
-        wit.claimAirdrop(_proof(aliceLeaf), bobAlloc, bobAlloc, keccak256("b"));
+        wit.claimAirdrop(_proof(aliceLeaf), 1, bobAlloc, bobAlloc, keccak256("b"));
         assertEq(wit.airdropAuthorized(), AIRDROP_TOTAL, "airdrop fully claimed");
         assertEq(wit.undistributed(), 0, "nothing left to distribute");
         // a stray transfer of WIT into the distributor must NOT reappear as releasable
@@ -484,10 +494,10 @@ contract WitnessCurveTest is Test {
         vm.stopPrank();
         bytes32 reused = keccak256("reused-commit");
         vm.startPrank(alice);
-        c.claimAirdrop(_proof(bobLeaf), aliceAlloc, 400e8, reused);
+        c.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, 400e8, reused);
         vm.expectRevert(MockPool.DepositExists.selector);
-        c.claimAirdrop(_proof(bobLeaf), aliceAlloc, 400e8, reused); // same value + commit -> same deposit id
-        c.claimAirdrop(_proof(bobLeaf), aliceAlloc, 400e8, keccak256("fresh-commit")); // a fresh commit succeeds
+        c.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, 400e8, reused); // same value + commit -> same deposit id
+        c.claimAirdrop(_proof(bobLeaf), 0, aliceAlloc, 400e8, keccak256("fresh-commit")); // a fresh commit succeeds
         vm.stopPrank();
         assertEq(c.claimed(aliceLeaf), 800e8, "both fresh-deposit claims counted");
     }
