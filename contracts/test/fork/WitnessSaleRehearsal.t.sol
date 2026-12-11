@@ -63,7 +63,8 @@ contract WitnessSaleRehearsal is Test {
         if (!_live()) return;
         // The sale now holds the reserve line too, and sweepUnsold is what locks it. Funding the lock
         // directly stranded that line for 180 days on a failed raise. IMD round 4 medium.
-        assertEq(IWit(WIT).balanceOf(address(sale)), REQUIRED + RESERVE_LINE, "sale holds owed + the line");
+        assertEq(IWit(WIT).balanceOf(address(sale)), REQUIRED + 6_600_000 ether + RESERVE_LINE,
+            "sale holds owed + the pool budget + the line");
         assertEq(reserve.locked(), 0, "the lock is filled by the sweep, not at deploy");
         assertEq(address(reserve.WIT()), WIT, "lock is over the real WIT");
         assertEq(reserve.BENEFICIARY(), ARTIST, "lock pays the artist");
@@ -157,7 +158,7 @@ contract WitnessSaleRehearsal is Test {
         }
 
         sale.sweepUnsold(); // permissionless: anyone may call it
-        assertEq(reserve.locked(), 8_540_000 ether, "line + unsold, the figure both headers publish");
+        assertEq(reserve.locked(), 13_140_000 ether, "line + unsold + the pool budget the raise never used");
         assertEq(IWit(WIT).balanceOf(address(sale)), 0, "nothing stranded");
     }
 

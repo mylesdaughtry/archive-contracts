@@ -36,6 +36,8 @@ contract DeployWitnessSaleTest is Test {
     uint256 constant SEED = 17_850_000 ether;
     uint256 constant REQUIRED = 8_250_000 ether;
     uint256 constant RESERVE_LINE = 2_790_000 ether;
+    uint256 constant POOL_BUDGET = 6_600_000 ether;
+    uint256 constant TO_SALE = REQUIRED + POOL_BUDGET + RESERVE_LINE; // 17,640,000
 
     MockWit wit;
     address broadcaster;
@@ -70,7 +72,8 @@ contract DeployWitnessSaleTest is Test {
     /// The sale holds the reserve line; the lock starts EMPTY and is filled by the sweep.
     function test_funds_the_sale_with_the_reserve_line_included() public {
         (WitnessSale sale, WitnessReserve reserve) = _run(SEED);
-        assertEq(wit.balanceOf(address(sale)), REQUIRED + RESERVE_LINE, "sale holds what it owes plus the line");
+        assertEq(wit.balanceOf(address(sale)), TO_SALE, "sale holds what it owes, the pool budget and the line");
+        assertEq(SEED - TO_SALE, 210_000 ether, "what the deploy leaves in the wallet is exactly the earmark");
         assertTrue(sale.funded(), "and is buyable");
         assertEq(reserve.locked(), 0, "the lock is filled by sweepUnsold, not at deploy");
         assertEq(address(reserve.WIT()), WIT);
@@ -101,7 +104,7 @@ contract DeployWitnessSaleTest is Test {
         assertEq(wit.balanceOf(address(sale)), 0, "the sale is empty");
         assertEq(
             wit.balanceOf(ARTIST) - before,
-            REQUIRED + RESERVE_LINE,
+            TO_SALE,
             "the whole launch budget is back, so the raise can simply be re-run"
         );
     }
@@ -118,6 +121,7 @@ contract DeployWitnessSaleTest is Test {
         }
         assertEq(sale.raised(), 3.3 ether);
 
+        uint256 artistBefore = wit.balanceOf(ARTIST);
         vm.prank(ARTIST);
         sale.withdraw();
         vm.prank(ARTIST);
@@ -129,6 +133,7 @@ contract DeployWitnessSaleTest is Test {
         sale.sweepUnsold(); // permissionless
 
         assertEq(reserve.locked(), RESERVE_LINE, "the line is locked at a FULL raise too");
+        assertEq(wit.balanceOf(ARTIST) - artistBefore, POOL_BUDGET, "withdraw hands over exactly the pairing");
         assertEq(wit.balanceOf(address(sale)), 0, "nothing stranded");
     }
 
@@ -154,8 +159,8 @@ contract DeployWitnessSaleTest is Test {
         }
         sale.sweepUnsold();
 
-        // 2,790,000 line + (3.3 - 1) * 2,500,000 unsold
-        assertEq(reserve.locked(), 8_540_000 ether, "matches the figure both headers publish");
+        // 2,790,000 line + 5,750,000 unsold + 4,600,000 of pool budget the raise never called for
+        assertEq(reserve.locked(), 13_140_000 ether, "the figure the auditors said should be locked");
         assertEq(wit.balanceOf(address(sale)), 0, "nothing stranded");
     }
 }

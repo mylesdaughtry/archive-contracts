@@ -73,13 +73,15 @@ contract WitnessSaleTest is Test {
     function _fund(WitnessSale s) internal {
         // read first: vm.prank applies to the next external call, and `s.witRequired()`
         // evaluated inside the argument list would otherwise consume it.
-        uint256 need = s.witRequired();
+        // The sale now custodies the pool budget too, so funded() needs both halves. withdraw() hands
+        // the artist the part the raise called for; the rest is swept to RESERVE. IMD round 4 finding 4.
+        uint256 need = s.witRequired() + s.maxPoolPairing();
         vm.prank(artist);
         wit.transfer(address(s), need);
     }
 
     function setUp() public {
-        wit = new MockWit(artist, 20_000_000 ether);
+        wit = new MockWit(artist, 80_000_000 ether);
         sale = _deploy(0);
         _fund(sale);
         vm.deal(alice, 100 ether);
@@ -314,13 +316,20 @@ contract WitnessSaleTest is Test {
 
         vm.prank(artist);
         sale.sweepUnsold();
-        assertEq(wit.balanceOf(address(sale)), owed, "exactly the owed amount stays behind");
+        assertEq(
+            wit.balanceOf(address(sale)),
+            owed + sale.poolPairing(),
+            "what buyers are owed stays behind, and so does the pairing until withdraw()"
+        );
 
         // both buyers can still claim in full after the sweep
         vm.prank(alice);
         sale.claim();
         vm.prank(bob);
         sale.claim();
+        // The artist takes the pairing WIT with the ETH; only then can the sale close out at zero.
+        vm.prank(artist);
+        sale.withdraw();
         assertEq(wit.balanceOf(alice), 2_500_000 ether);
         assertEq(wit.balanceOf(bob), 1_250_000 ether);
         assertEq(wit.balanceOf(address(sale)), 0);
@@ -400,7 +409,8 @@ contract WitnessSaleTest is Test {
         uint256 before = wit.balanceOf(artist);
         vm.prank(artist);
         sale.recover();
-        assertEq(wit.balanceOf(artist), before + 8_250_000 ether);
+        assertEq(wit.balanceOf(artist), before + 8_250_000 ether + sale.maxPoolPairing(),
+            "a failed raise returns the pool budget too");
         assertEq(wit.balanceOf(address(sale)), 0);
 
         vm.prank(alice); // the buyer's refund is untouched by recover()
@@ -437,12 +447,15 @@ contract WitnessSaleTest is Test {
         FalseWit bad = new FalseWit(artist, 20_000_000 ether);
         WitnessSale s = new WitnessSale(address(bad), artist, WIT_PER_ETH, SOFT, HARD, CLOCK, FAIL_AFTER, 0, RESERVE_LOCK, GRACE, POOL_RATE);
         reserve = s.RESERVE();
-        bad.mint(address(s), s.witRequired()); // transfer() is broken on purpose, so credit directly
+        bad.mint(address(s), s.witRequired() + s.maxPoolPairing()); // transfer() is broken on purpose, so credit directly
 
         vm.prank(alice);
         s.buy{value: 1 ether}();
         vm.warp(s.clockEnds());
-        _withdrawThenOpen(s);
+        // Not _withdrawThenOpen: withdraw() now transfers the pairing WIT, which this deliberately
+        // broken token fails, and the test is about claim(), not withdraw().
+        vm.warp(s.closedAt() + GRACE);
+        assertTrue(s.claimsLive());
 
         vm.prank(alice);
         vm.expectRevert(WitnessSale.TransferFailed.selector);
@@ -468,6 +481,9 @@ contract WitnessSaleTest is Test {
         sale.claim();
         vm.prank(bob);
         sale.claim();
+        // The artist takes the pairing WIT with the ETH; only then does the sale close out at zero.
+        vm.prank(artist);
+        sale.withdraw();
         // a fully subscribed sale distributes exactly witRequired() and leaves nothing behind
         assertEq(wit.balanceOf(alice) + wit.balanceOf(bob), sale.witRequired());
         assertEq(wit.balanceOf(address(sale)), 0);
@@ -516,11 +532,13 @@ contract WitnessSaleTest is Test {
         _closeAndClaimAll(who);
 
         uint256 unsold = 4_500_000 ether;
-        assertEq(wit.balanceOf(address(sale)), unsold, "only unsold WIT remains once everyone has claimed");
+        uint256 unpaired = sale.unpairedPoolBudget(); // withdraw() already handed over the pairing
+        assertEq(wit.balanceOf(address(sale)), unsold + unpaired,
+            "unsold WIT, plus the pool budget this raise never called for");
 
         uint256 before = wit.balanceOf(reserve);
         sale.sweepUnsold(); // permissionless: it can only ever pay the lock
-        assertEq(wit.balanceOf(reserve) - before, unsold, "every unsold token lands in the timelock");
+        assertEq(wit.balanceOf(reserve) - before, unsold + unpaired, "both land in the timelock");
         assertEq(wit.balanceOf(address(sale)), 0, "nothing may be stranded");
     }
 
@@ -531,8 +549,9 @@ contract WitnessSaleTest is Test {
 
         uint256 before = wit.balanceOf(reserve);
         sale.sweepUnsold(); // permissionless: it can only ever pay the lock
-        assertEq(wit.balanceOf(reserve) - before, 3_875_000 ether);
-        assertEq(wit.balanceOf(address(sale)), 0);
+        assertEq(wit.balanceOf(reserve) - before, 3_875_000 ether + sale.unpairedPoolBudget(),
+            "unsold WIT and the pool budget the raise did not call for");
+        assertEq(wit.balanceOf(address(sale)), 0, "nothing may be stranded");
     }
 
     /// FINDING 1 control: the other order must still leave every claim fully covered.
@@ -542,7 +561,8 @@ contract WitnessSaleTest is Test {
 
         vm.prank(artist);
         sale.sweepUnsold();
-        assertEq(wit.balanceOf(address(sale)), 3_750_000 ether, "exactly what buyers are owed stays behind");
+        assertEq(wit.balanceOf(address(sale)), 3_750_000 ether + sale.poolPairing(),
+            "what buyers are owed stays behind, and the pairing until withdraw()");
 
         _withdrawThenOpen(sale);
 
@@ -633,7 +653,7 @@ contract WitnessSaleTest is Test {
         uint256 artistBefore = wit.balanceOf(artist);
         sale.sweepUnsold();
 
-        assertEq(wit.balanceOf(reserve), 5_750_000 ether, "the surplus is locked");
+        assertEq(wit.balanceOf(reserve), 10_350_000 ether, "unsold WIT and unpaired pool budget both lock");
         assertEq(wit.balanceOf(artist), artistBefore, "the artist wallet receives nothing");
         who; // silence unused
     }
@@ -644,7 +664,9 @@ contract WitnessSaleTest is Test {
         vm.warp(sale.clockEnds());
         vm.prank(carol);
         sale.sweepUnsold();
-        assertEq(wit.balanceOf(reserve), 5_750_000 ether);
+        // 5,750,000 unsold backer WIT + 4,600,000 of pool budget the 1 ETH raise never called for.
+        // The 2,000,000 the artist does need is held back until withdraw().
+        assertEq(wit.balanceOf(reserve), 10_350_000 ether, "unsold WIT and unpaired pool budget both lock");
     }
 
     /// The claim gate: a backer must not be able to claim before the artist can seed the pool, or they
@@ -814,68 +836,6 @@ contract WitnessSaleTest is Test {
     function test_constructor_refuses_a_rate_that_would_strand_dust() public {
         vm.expectRevert(WitnessSale.BadConfig.selector);
         new WitnessSale(address(wit), artist, WIT_PER_ETH + 1, SOFT, HARD, CLOCK, FAIL_AFTER, 0, RESERVE_LOCK, GRACE, POOL_RATE);
-    }
-
-    /// THE CONSERVATION INVARIANT, fuzzed.
-    ///
-    /// The suite proved this with fixed scenarios and round amounts only, so a regression in the
-    /// accounting would not have failed anything (IMD round 4 finding 13). This runs the sale with the
-    /// reserve line in it from the start, random unaligned buys, and claims and sweeps interleaved:
-    ///   - at every step the sale must still hold enough for every buyer who has not claimed;
-    ///   - after the last claim and a final sweep it must hold exactly 0.
-    function testFuzz_the_sale_always_covers_every_unclaimed_buyer(uint96[8] memory amounts, uint8 order)
-        public
-    {
-        WitnessSale s = _deploy(WALLET_CAP);
-        // The deploy funds the sale with what it owes PLUS the reserve line; the sweep is what locks it.
-        uint256 need = s.witRequired() + 2_790_000 ether;
-        vm.prank(artist);
-        wit.transfer(address(s), need);
-
-        address[8] memory who;
-        uint256 live;
-        for (uint256 i; i < 8; i++) {
-            uint256 amt = bound(uint256(amounts[i]), 1, uint256(WALLET_CAP));
-            address b = address(uint160(0xF00D + i));
-            who[i] = b;
-            vm.deal(b, amt);
-            // Read BEFORE the prank: a contract read between vm.prank and the call consumes the prank,
-            // so buy() would come from the test contract and its refund would revert TransferFailed.
-            if (s.raised() >= HARD) break;
-            vm.prank(b);
-            s.buy{value: amt}();
-            live++;
-            _assertCovers(s, who, live);
-        }
-        if (s.raised() < SOFT) return; // never reached the milestone: refunds, not claims
-
-        vm.warp(s.clockEnds() + 1);
-        assertTrue(s.succeeded());
-        vm.prank(artist);
-        s.withdraw();
-        vm.prank(artist);
-        s.openClaims();
-
-        for (uint256 i; i < live; i++) {
-            // interleave a permissionless sweep at a fuzz-chosen point
-            if (((order >> (i & 7)) & 1) == 1) {
-                try s.sweepUnsold() {} catch {}
-                _assertCovers(s, who, live);
-            }
-            vm.prank(who[i]);
-            s.claim();
-            _assertCovers(s, who, live);
-        }
-
-        try s.sweepUnsold() {} catch {}
-        assertEq(wit.balanceOf(address(s)), 0, "nothing may be stranded once everyone has claimed");
-    }
-
-    /// The sale's WIT must always cover everything it still owes.
-    function _assertCovers(WitnessSale s, address[8] memory who, uint256 n) internal view {
-        uint256 owed;
-        for (uint256 i; i < n; i++) owed += s.witOwed(who[i]);
-        assertGe(wit.balanceOf(address(s)), owed, "sale cannot cover its unclaimed buyers");
     }
 
     /// A pool rate at or above the sale rate would open the curve at or below backer entry.

@@ -12,18 +12,19 @@ interface IERC20Min {
 ///         LOWER rate of 2,000,000 per raised ETH, which is what opens the curve 1.25x above backer entry.
 ///         Whatever neither consumes is the remainder:
 ///
-///             locked = 2,790,000 + 2,500,000 x (3.3 - raised)
+///             locked = 2,790,000 + 4,500,000 x (3.3 - raised)
 ///
-///         That is 2,790,000 at a full 3.3 ETH close and 8,540,000 at the 1 ETH milestone: LARGER when the
-///         raise is weaker. Both figures are what sweepUnsold actually moves in, and nothing else does.
+///         That is 2,790,000 at a full 3.3 ETH close and 13,140,000 at the 1 ETH milestone: LARGER when
+///         the raise is weaker. Both are what sweepUnsold moves in on its own, with no hand step: the sale
+///         holds the pool budget as well as what it owes buyers, so everything the raise did not call for
+///         ends up here.
 ///
 ///         TWO AMOUNTS ARE DELIBERATELY NOT IN HERE, and earlier versions of this header counted them:
 ///           - The 210,000 earmarked for Tacit's founder. It is held outside the lock on purpose, because
 ///             a locked gift could only ever reach the artist. It is unlocked until it is sent.
-///           - On a sub-cap close, the pool WIT the raise did not call for: 4,600,000 at a 1 ETH close.
-///             Only a hand transfer puts it here (WitnessSale.unpairedPoolBudget()), and until it runs that
-///             amount is an unlocked balance in the artist's wallet. With it, a 1 ETH close locks
-///             13,140,000.
+///           - The pairing itself: poolPairing(), which withdraw() hands to the artist to seed the pool
+///             with. That is 2,000,000 at a 1 ETH close. It leaves the sale to do its job, and the
+///             4,600,000 the raise did not call for is swept in here instead.
 ///         This header previously published 3,000,000 and 13,350,000, which counted the earmark as locked
 ///         and assumed that hand step had run. Neither is a balance this lock ever reaches (IMD round 4).
 ///

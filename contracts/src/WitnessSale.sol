@@ -81,19 +81,21 @@ interface IERC20Min {
 ///             after 180 days release() sends any amount to that wallet with no constraint on its use.
 ///             "For future paired liquidity" is an intention this code does not enforce. The lock is real
 ///             and one-way; what it buys is 180 days, not a different owner. It is largest when the raise
-///             is weakest. What the lock actually holds after the sweep is
-///             2,790,000 + 2,500,000 x (3.3 - raised): 2,790,000 at a full close, 8,540,000 at a 1 ETH
-///             close, and 13,140,000 at 1 ETH once the unpaired pool budget is sent as well. An earlier
-///             version of this line said 5,750,000 at a 1 ETH close, which counted only the swept part and
-///             ignored the reserve line already sitting there, understating it by 2,790,000 (IMD round 4).
+///             is weakest. What the lock holds after the sweep is
+///             2,790,000 + 4,500,000 x (3.3 - raised): 2,790,000 at a full close and 13,140,000 at a
+///             1 ETH close. Nothing about that is optional or hand-run.
 ///           - sweepUnsold is what locks it, at every raise. The deploy funds the SALE with
 ///             witRequired() + 2,790,000, so the surplus above what buyers are owed is exactly the reserve
 ///             line at a full raise and more at a weak one. An earlier version transferred the line
 ///             straight into the lock at deploy, which stranded it for 180 days whenever the raise FAILED,
 ///             because recover() only returns what the sale holds (IMD round 4 medium).
-///           - The 210,000 earmark and the pool pairing pass through the artist's wallet to do their job
-///             and are NOT locked while they sit there. On a sub-cap close the pool WIT the raise did not
-///             call for also stays in the wallet until the artist sends it on: see unpairedPoolBudget().
+///           - The SALE holds the pool budget, not the artist. withdraw() hands over exactly
+///             poolPairing(), the amount the raise actually called for, and the sweep locks the rest. On a
+///             1 ETH close that is 2,000,000 out and 4,600,000 locked. Until this round the whole
+///             6,600,000 sat unlocked in the artist's wallet with only a view and an instruction covering
+///             the remainder (IMD round 4 finding 4).
+///           - The ONLY unlocked WIT the artist holds at launch is the 210,000 earmark, and the pairing
+///             between withdraw() and the moment it is seeded into the pool.
 ///
 ///         The honest exception: see trust assumption 1. If the artist buys through their own wallets they
 ///         hold backer WIT like any other backer, unlocked, and nothing on chain distinguishes that from a
@@ -219,6 +221,7 @@ contract WitnessSale {
     event Claimed(address indexed buyer, uint256 wit);
     event Refunded(address indexed buyer, uint256 weiOut);
     event Withdrawn(address indexed artist, uint256 weiOut);
+    event PairingReleased(address indexed artist, uint256 wit);
     event Recovered(address indexed artist, uint256 wit);
     event Swept(address indexed reserve, uint256 wit);
     event ClaimsOpened(uint256 at);
@@ -321,7 +324,15 @@ contract WitnessSale {
 
     /// @notice True once the contract holds enough WIT to cover a fully subscribed sale.
     function funded() public view returns (bool) {
-        return WIT.balanceOf(address(this)) >= witRequired();
+        return WIT.balanceOf(address(this)) >= witRequired() + maxPoolPairing();
+    }
+
+    /// @notice The most WIT the pool can ever need: a fully subscribed raise paired at POOL_RATE_PER_ETH.
+    ///         The sale holds this alongside what it owes buyers, so the pool budget is never an unlocked
+    ///         balance in a wallet. withdraw() hands over the part the raise actually called for and
+    ///         sweepUnsold sends the rest to RESERVE. IMD round 4 finding 4.
+    function maxPoolPairing() public view returns (uint256) {
+        return (HARD_CAP * POOL_RATE_PER_ETH) / 1 ether;
     }
 
     /// @notice The soft cap was never reached in time: everyone refunds, the artist recovers the WIT.
@@ -531,9 +542,15 @@ contract WitnessSale {
         if (!succeeded()) revert NotSucceeded();
         if (withdrawn) revert AlreadyDone();
         withdrawn = true;
+        // Hand over the WIT the pool actually needs, with the ETH it pairs against. The artist still wraps
+        // and seeds by hand (a confidential LP add needs a client-side proof), but they never custody the
+        // rest of the budget: whatever the raise did not call for stays here for sweepUnsold to lock.
+        uint256 pairing = poolPairing();
+        if (pairing != 0 && !WIT.transfer(ARTIST, pairing)) revert TransferFailed();
         uint256 amount = address(this).balance;
         _send(ARTIST, amount);
         emit Withdrawn(ARTIST, amount);
+        emit PairingReleased(ARTIST, pairing);
     }
 
     /// @notice Artist: reclaim the WIT after a failed raise. Buyers' refunds are unaffected — their ETH is held
@@ -560,6 +577,9 @@ contract WitnessSale {
         // Only what is STILL owed, i.e. the claims not yet taken. Using the lifetime `raised` here would
         // double-count every claim already paid out and strand that much WIT permanently.
         uint256 owed = (raised * WIT_PER_ETH) / 1 ether - witClaimed;
+        // Until withdraw() runs, the pairing WIT is still owed to the artist for seeding. Sweeping it into
+        // the lock first would make the pool unseedable and strand the launch.
+        if (!withdrawn) owed += poolPairing();
         uint256 held = WIT.balanceOf(address(this));
         if (held <= owed) revert NothingToClaim();
         uint256 surplus = held - owed; // every unclaimed buyer stays fully covered

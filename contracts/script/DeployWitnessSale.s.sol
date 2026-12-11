@@ -64,10 +64,10 @@ interface IWitMin {
 ///              your assertion. If you never call it, claims open on their own CLAIM_GRACE after the close.
 ///           4. Backers call claim() for their WIT. sweepUnsold() sends everything above what buyers are
 ///              owed to the RESERVE timelock, not to you; anyone may call it. At a full raise that is the
-///              2,790,000 reserve line; at a 1 ETH close it is 8,540,000.
-///           5. Send sale.unpairedPoolBudget() to sale.RESERVE(). On a sub-cap close you pair less than the
-///              6,600,000 the budget allowed, and the difference is pool WIT you are holding unlocked.
-///              Nothing on chain does this for you: 4,600,000 at a 1 ETH close, 0 at a full one.
+///              2,790,000 reserve line; at a 1 ETH close it is 13,140,000, because the pool budget the
+///              raise never called for is in the sale rather than your wallet.
+///              Nothing is left for you to move by hand: the sale held the pool budget, withdraw() gave
+///              you only what the raise called for, and the sweep locked the rest.
 contract DeployWitnessSale is Script {
     // ───────────────── pinned deployment constants ─────────────────
 
@@ -158,15 +158,9 @@ contract DeployWitnessSale is Script {
         // funded, buyable sale with nothing behind it and still report success, reproducing the exact state
         // round 3 called a medium while appearing to pass. IMD round 4.
         require(
-            held >= required + RESERVE_LINE,
-            "artist holds less WIT than the sale + reserve line need: run authorizeSeed first"
+            held >= required + poolPairing + RESERVE_LINE,
+            "artist holds less WIT than sale + pool + reserve need: run authorizeSeed first"
         );
-        if (block.chainid == 1) {
-            require(
-                held >= required + poolPairing + RESERVE_LINE,
-                "artist holds less WIT than sale + pool + reserve need: run authorizeSeed first"
-            );
-        }
 
         vm.startBroadcast();
 
@@ -198,14 +192,18 @@ contract DeployWitnessSale is Script {
         // full raise where the old code swept nothing. recover() returns it after a failure. And because it
         // is one transfer rather than two independent ones, the off-chain-1 gap closes too: there is no
         // balance that funds the sale while leaving the lock empty, on any chain.
-        uint256 toSale = required + RESERVE_LINE;
+        // required + the whole pool budget + the reserve line = 17,640,000, leaving the artist exactly
+        // the 210,000 earmark. The sale custodies the pool budget so it is never an unlocked wallet
+        // balance; withdraw() hands over poolPairing() and the sweep locks the rest. IMD round 4.
+        uint256 toSale = required + poolPairing + RESERVE_LINE;
         require(IWitMin(WIT).transfer(address(sale), toSale), "WIT transfer to the sale failed");
         // Assert the end state rather than trusting the transfer: funded() is what buy() actually gates on.
         require(sale.funded(), "sale did not end up funded; buy() would revert for everyone");
         require(
             IWitMin(WIT).balanceOf(address(sale)) >= toSale,
-            "sale does not hold the reserve line; sweepUnsold would have nothing to lock"
+            "sale does not hold the pool budget and reserve line; the sweep would have nothing to lock"
         );
+        require(SEED_BUDGET - toSale == EARMARK, "what stays in the wallet is not exactly the earmark");
 
         vm.stopBroadcast();
 
