@@ -192,10 +192,15 @@ contract WitnessCurve {
 
     // ───────────────────────── seed ─────────────────────────
 
-    /// @notice One-time: release the launch seed to the artist as the public WIT token. The artist
-    ///         wraps it into a confidential note, pairs it 100% into the WIT/cETH pool, and time-locks
-    ///         the LP (artist commitments; see spec §11). Must happen before the airdrop can advance,
-    ///         so the seed is reserved before any claim.
+    /// @notice One-time: release the launch seed to the artist as the public WIT token. Must happen
+    ///         before the airdrop can advance, so the seed is reserved before any claim.
+    ///
+    ///         DO NOT pair the seed 100% into the pool. This line used to say exactly that, and following
+    ///         it would open the curve BELOW what backers paid: 9,600,000 against 3.3 ETH is ~0.86x backer
+    ///         entry at a full raise, and ~0.26x at a 1 ETH close. The seed funds three things, not one.
+    ///         Pair WitnessSale.poolPairing() (raised * 2,000,000) against WitnessSale.pairingEth(), fund
+    ///         the sale with witRequired(), and leave the reserve line in the WitnessReserve timelock.
+    ///         script/DeployWitnessSale.s.sol is authoritative for every figure. IMD f5f3b90a finding 11.
     function authorizeSeed() external onlyArtist {
         if (seeded) revert AlreadySeeded();
         seeded = true;

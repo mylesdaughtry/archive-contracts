@@ -56,7 +56,12 @@ interface IWitMin {
 ///              backers paid. Seed too MUCH WIT and the curve opens below their entry, leaving every backer
 ///              underwater; seed too little and the public buys a thinner float at a higher price. This
 ///              number is the one hand-entered value in the whole launch, so check it twice.
-///           3. Backers call claim() for their WIT. sweepUnsold() returns only the surplus above what is owed.
+///           3. Backers call claim() for their WIT. sweepUnsold() sends the surplus above what is owed to
+///              the RESERVE timelock, not to you; anyone may call it.
+///           4. Send sale.unpairedPoolBudget() to the RESERVE. On a sub-cap close you pair less than the
+///              6,600,000 the budget allowed, and the difference is pool WIT you are holding unlocked. The
+///              deploy locks the reserve line, but it cannot know the raise, so this step is yours. Until it
+///              runs, that amount is an unlocked artist balance: 4,600,000 at a 1 ETH close, 0 at a full one.
 contract DeployWitnessSale is Script {
     // ───────────────── pinned deployment constants ─────────────────
 
@@ -66,8 +71,8 @@ contract DeployWitnessSale is Script {
     address constant ARTIST = 0xa20beb377b1c0326c62D0AF7F5a1a79F1DF54AbC;
 
     uint256 constant WIT_PER_ETH = 2_500_000 ether; // 1 ETH = 2,500,000 WIT for backers
-    /// @dev The rate the POOL is seeded at, per raised ETH. Not used by the sale contract: it is the
-    ///      operational number for the hand-seeding step, pinned here so the 1.25x premium is checked.
+    /// @dev The rate the POOL is seeded at, per raised ETH. Passed to the sale, which validates it, stores
+    ///      it as an immutable and computes poolPairing() and targetOpenPriceBps() from it.
     uint256 constant POOL_RATE_PER_ETH = 2_000_000 ether;
     uint256 constant SOFT_CAP = 1 ether;            // launch milestone
     uint256 constant HARD_CAP = 3.3 ether;          // sale closes here
@@ -83,6 +88,14 @@ contract DeployWitnessSale is Script {
 
     /// @dev The seed the artist holds for the launch (85% of the 21,000,000 cap). Sale + pool both draw on it.
     uint256 constant SEED_BUDGET = 17_850_000 ether;
+    /// @dev Set aside for Tacit's founder and deliberately NOT locked, because a locked gift could only ever
+    ///      reach the artist. Stays in the artist's wallet until a confirmed address exists.
+    uint256 constant EARMARK = 210_000 ether;
+    /// @dev The reserve line: what is left of the seed once the sale, the maximum pool pairing and the
+    ///      earmark are accounted for. This is transferred INTO the timelock during the deploy. Before
+    ///      IMD f5f3b90a finding 1 nothing moved it, so at a full raise sweepUnsold had nothing to sweep
+    ///      and the header's "swept into a WitnessReserve timelock" was false.
+    uint256 constant RESERVE_LINE = 2_790_000 ether;
 
     function run() external {
         // ── preflight: refuse to broadcast anything that disagrees with the intended launch ──
@@ -114,6 +127,9 @@ contract DeployWitnessSale is Script {
         // 210,000 of this reserve (1% of supply) is earmarked for the author of Tacit and is unsent: see
         // the WitnessSale header. The spendable remainder is 2,790,000.
         require(SEED_BUDGET - required - poolPairing == 3_000_000 ether, "reserve drifted from 3,000,000");
+        require(RESERVE_LINE + EARMARK == 3_000_000 ether, "reserve line + earmark drifted from 3,000,000");
+        require(RESERVE_LINE == 2_790_000 ether, "reserve line is not 2,790,000");
+        require(EARMARK == 210_000 ether, "earmark is not 210,000");
 
         // The backer premium: the curve must open ABOVE what backers paid, never below, or they are
         // underwater the moment it opens.
@@ -134,31 +150,42 @@ contract DeployWitnessSale is Script {
         uint256 held = IWitMin(WIT).balanceOf(broadcaster);
         if (block.chainid == 1) {
             require(
-                held >= required + poolPairing,
-                "artist holds less WIT than sale + pool need: run authorizeSeed first"
+                held >= required + poolPairing + RESERVE_LINE,
+                "artist holds less WIT than sale + pool + reserve need: run authorizeSeed first"
             );
         }
 
         vm.startBroadcast();
 
-        // The timelock FIRST, because the sale binds to it immutably. Without this the sale's "the artist's
-        // only WIT is timelocked" claim is just text: a sub-cap close would return the unsold WIT to an
-        // ordinary wallet, unlocked, and the larger the shortfall the larger that balance.
-        WitnessReserve reserve = new WitnessReserve(WIT, ARTIST, RESERVE_LOCK);
-
+        // The sale DEPLOYS its own timelock, so the binding is provable from the sale's creation and no
+        // deploy can bind the wrong thing. This script no longer constructs one. IMD f5f3b90a finding 2.
         WitnessSale sale = new WitnessSale(
             WIT, ARTIST, WIT_PER_ETH, SOFT_CAP, HARD_CAP, CLOCK, FAIL_AFTER, PER_WALLET_CAP,
-            address(reserve), CLAIM_GRACE, POOL_RATE_PER_ETH
+            RESERVE_LOCK, CLAIM_GRACE, POOL_RATE_PER_ETH
         );
-        require(sale.RESERVE() == address(reserve), "sale is not bound to the reserve");
+        WitnessReserve reserve = WitnessReserve(sale.RESERVE());
+        // Read the lock's own state rather than comparing the argument with itself, which proved nothing.
+        require(address(reserve) != address(0), "sale did not create a reserve");
+        require(address(reserve.WIT()) == WIT, "reserve is locked over the wrong token");
+        require(reserve.BENEFICIARY() == ARTIST, "reserve pays someone other than the artist");
+        require(reserve.unlockAt() == block.timestamp + RESERVE_LOCK, "reserve lock is not 180 days out");
         require(sale.POOL_RATE_PER_ETH() == POOL_RATE_PER_ETH, "pool rate not published on the sale");
-        require(sale.openPremiumBps() == 12500, "the published premium is not 1.25x");
+        require(sale.targetOpenPriceBps() == 12500, "the published open price is not 1.25x entry");
 
         // Fund it in the same run so the sale is never live-but-unbuyable.
         if (held >= required) {
             require(IWitMin(WIT).transfer(address(sale), required), "WIT transfer to the sale failed");
             // Assert the end state rather than trusting the transfer: funded() is what buy() actually gates on.
             require(sale.funded(), "sale did not end up funded; buy() would revert for everyone");
+        }
+
+        // Put the reserve line IN the lock, here, in the same broadcast. sweepUnsold can only ever move WIT
+        // the SALE holds, and the sale is funded with exactly what it owes backers, so at a full raise it has
+        // no surplus and the lock would stay empty for ever. Locking it at deploy makes the header's claim
+        // true at every raise instead of only at a weak one. IMD f5f3b90a finding 1.
+        if (held >= required + RESERVE_LINE) {
+            require(IWitMin(WIT).transfer(address(reserve), RESERVE_LINE), "reserve line transfer failed");
+            require(reserve.locked() >= RESERVE_LINE, "reserve line did not land in the timelock");
         }
 
         vm.stopBroadcast();
