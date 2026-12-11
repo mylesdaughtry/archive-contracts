@@ -59,9 +59,11 @@ contract WitnessSaleTest is Test {
     uint256 constant CLOCK = 24 hours;               // window after the milestone
     uint256 constant FAIL_AFTER = 24 hours;          // milestone missed by here -> refunds
     uint256 constant WALLET_CAP = 0.25 ether;        // max per backer
+    uint256 constant GRACE = 72 hours;               // claims open on their own this long after close
+    address reserve = address(0xBEE5E);  // stand-in for the WitnessReserve timelock
 
     function _deploy(uint256 perWalletCap) internal returns (WitnessSale s) {
-        s = new WitnessSale(address(wit), artist, WIT_PER_ETH, SOFT, HARD, CLOCK, FAIL_AFTER, perWalletCap);
+        s = new WitnessSale(address(wit), artist, WIT_PER_ETH, SOFT, HARD, CLOCK, FAIL_AFTER, perWalletCap, reserve, GRACE, POOL_RATE);
     }
 
     function _fund(WitnessSale s) internal {
@@ -91,15 +93,15 @@ contract WitnessSaleTest is Test {
 
     function test_constructor_rejects_bad_config() public {
         vm.expectRevert(WitnessSale.BadConfig.selector);
-        new WitnessSale(address(0), artist, WIT_PER_ETH, SOFT, HARD, CLOCK, FAIL_AFTER, 0);
+        new WitnessSale(address(0), artist, WIT_PER_ETH, SOFT, HARD, CLOCK, FAIL_AFTER, 0, reserve, GRACE, POOL_RATE);
         vm.expectRevert(WitnessSale.BadConfig.selector);
-        new WitnessSale(address(wit), address(0), WIT_PER_ETH, SOFT, HARD, CLOCK, FAIL_AFTER, 0);
+        new WitnessSale(address(wit), address(0), WIT_PER_ETH, SOFT, HARD, CLOCK, FAIL_AFTER, 0, reserve, GRACE, POOL_RATE);
         vm.expectRevert(WitnessSale.BadConfig.selector);
-        new WitnessSale(address(wit), artist, 0, SOFT, HARD, CLOCK, FAIL_AFTER, 0);
+        new WitnessSale(address(wit), artist, 0, SOFT, HARD, CLOCK, FAIL_AFTER, 0, reserve, GRACE, POOL_RATE);
         vm.expectRevert(WitnessSale.BadConfig.selector); // hardCap < softCap
-        new WitnessSale(address(wit), artist, WIT_PER_ETH, 2 ether, 1 ether, CLOCK, FAIL_AFTER, 0);
+        new WitnessSale(address(wit), artist, WIT_PER_ETH, 2 ether, 1 ether, CLOCK, FAIL_AFTER, 0, reserve, GRACE, POOL_RATE);
         vm.expectRevert(WitnessSale.BadConfig.selector);
-        new WitnessSale(address(wit), artist, WIT_PER_ETH, SOFT, HARD, 0, FAIL_AFTER, 0);
+        new WitnessSale(address(wit), artist, WIT_PER_ETH, SOFT, HARD, 0, FAIL_AFTER, 0, reserve, GRACE, POOL_RATE);
     }
 
     function test_buy_reverts_until_the_wit_is_in_the_contract() public {
@@ -153,6 +155,8 @@ contract WitnessSaleTest is Test {
         vm.warp(sale.clockEnds());
         assertFalse(sale.isOpen());
         assertTrue(sale.succeeded());
+        vm.prank(artist);
+        sale.openClaims();
 
         vm.prank(bob);
         vm.expectRevert(WitnessSale.SaleNotOpen.selector);
@@ -248,6 +252,8 @@ contract WitnessSaleTest is Test {
         sale.buy{value: 0.5 ether}();
         vm.warp(sale.clockEnds());
         assertTrue(sale.succeeded());
+        vm.prank(artist); // the artist has seeded the pool by now, so claims open
+        sale.openClaims();
     }
 
     function test_claim_pays_the_fixed_price_once() public {
@@ -269,7 +275,7 @@ contract WitnessSaleTest is Test {
         vm.prank(alice);
         sale.buy{value: 0.4 ether}();
         vm.prank(alice);
-        vm.expectRevert(WitnessSale.NotSucceeded.selector);
+        vm.expectRevert(WitnessSale.ClaimsNotOpen.selector);
         sale.claim();
     }
 
@@ -323,8 +329,9 @@ contract WitnessSaleTest is Test {
         sale.sweepUnsold();
 
         _succeed();
+        // no longer artist-only: anyone may push the surplus into the lock, since that is its only
+        // possible destination. What still holds is that it cannot run before a success.
         vm.prank(alice);
-        vm.expectRevert(WitnessSale.NotArtist.selector);
         sale.sweepUnsold();
     }
 
@@ -423,12 +430,14 @@ contract WitnessSaleTest is Test {
 
     function test_a_false_returning_transfer_reverts_the_claim() public {
         FalseWit bad = new FalseWit(artist, 20_000_000 ether);
-        WitnessSale s = new WitnessSale(address(bad), artist, WIT_PER_ETH, SOFT, HARD, CLOCK, FAIL_AFTER, 0);
+        WitnessSale s = new WitnessSale(address(bad), artist, WIT_PER_ETH, SOFT, HARD, CLOCK, FAIL_AFTER, 0, reserve, GRACE, POOL_RATE);
         bad.mint(address(s), s.witRequired()); // transfer() is broken on purpose, so credit directly
 
         vm.prank(alice);
         s.buy{value: 1 ether}();
         vm.warp(s.clockEnds());
+        vm.prank(artist);
+        s.openClaims();
 
         vm.prank(alice);
         vm.expectRevert(WitnessSale.TransferFailed.selector);
@@ -443,6 +452,12 @@ contract WitnessSaleTest is Test {
         sale.buy{value: 1.3 ether}();
         assertEq(sale.raised(), HARD);
         assertTrue(sale.succeeded());
+
+        // Take the GRACE path rather than openClaims(): if the artist never opens claims, backers must
+        // still get their WIT. The artist can only bring this forward, never push it out.
+        assertFalse(sale.claimsLive(), "claims do not open the instant the cap fills");
+        vm.warp(sale.closedAt() + GRACE);
+        assertTrue(sale.claimsLive(), "claims open on their own, with no artist action at all");
 
         vm.prank(alice);
         sale.claim();
@@ -471,6 +486,8 @@ contract WitnessSaleTest is Test {
 
     function _closeAndClaimAll(address[] memory who) internal {
         vm.warp(sale.clockEnds());
+        vm.prank(artist);
+        sale.openClaims();
         for (uint256 i; i < who.length; ++i) {
             vm.prank(who[i]);
             sale.claim();
@@ -486,10 +503,9 @@ contract WitnessSaleTest is Test {
         uint256 unsold = 4_500_000 ether;
         assertEq(wit.balanceOf(address(sale)), unsold, "only unsold WIT remains once everyone has claimed");
 
-        uint256 before = wit.balanceOf(artist);
-        vm.prank(artist);
-        sale.sweepUnsold();
-        assertEq(wit.balanceOf(artist) - before, unsold, "the artist gets every unsold token back");
+        uint256 before = wit.balanceOf(reserve);
+        sale.sweepUnsold(); // permissionless: it can only ever pay the lock
+        assertEq(wit.balanceOf(reserve) - before, unsold, "every unsold token lands in the timelock");
         assertEq(wit.balanceOf(address(sale)), 0, "nothing may be stranded");
     }
 
@@ -498,10 +514,9 @@ contract WitnessSaleTest is Test {
         address[] memory who = _cappedBuyers(7); // 1.75 ETH -> 4,375,000 sold, 3,875,000 unsold
         _closeAndClaimAll(who);
 
-        uint256 before = wit.balanceOf(artist);
-        vm.prank(artist);
-        sale.sweepUnsold();
-        assertEq(wit.balanceOf(artist) - before, 3_875_000 ether);
+        uint256 before = wit.balanceOf(reserve);
+        sale.sweepUnsold(); // permissionless: it can only ever pay the lock
+        assertEq(wit.balanceOf(reserve) - before, 3_875_000 ether);
         assertEq(wit.balanceOf(address(sale)), 0);
     }
 
@@ -513,6 +528,9 @@ contract WitnessSaleTest is Test {
         vm.prank(artist);
         sale.sweepUnsold();
         assertEq(wit.balanceOf(address(sale)), 3_750_000 ether, "exactly what buyers are owed stays behind");
+
+        vm.prank(artist);
+        sale.openClaims();
 
         for (uint256 i; i < who.length; ++i) {
             vm.prank(who[i]);
@@ -554,6 +572,8 @@ contract WitnessSaleTest is Test {
         assertEq(sale.timeLeft(), 0, "the cap closed the sale, so no time is left on the clock");
 
         assertEq(sale.witOwed(alice), 2_500_000 ether);
+        vm.prank(artist);
+        sale.openClaims();
         vm.prank(alice);
         sale.claim();
         assertEq(sale.witOwed(alice), 0, "nothing is owed once it has been claimed");
@@ -589,6 +609,121 @@ contract WitnessSaleTest is Test {
         assertEq(sale.raised(), HARD, "one caller took the entire raise through throwaway addresses");
         assertTrue(sale.succeeded());
     }
+    // ───────────── round 2: the reserve lock and the claim gate ─────────────
+
+    /// The header claimed the artist's only WIT was timelocked while sweepUnsold paid their wallet. It
+    /// now pays the immutable RESERVE, and nobody can redirect it.
+    function test_sweep_pays_the_timelock_not_the_artist() public {
+        address[] memory who = _cappedBuyers(4); // 1 ETH raised -> 2,500,000 owed, 5,750,000 surplus
+        vm.warp(sale.clockEnds());
+
+        uint256 artistBefore = wit.balanceOf(artist);
+        sale.sweepUnsold();
+
+        assertEq(wit.balanceOf(reserve), 5_750_000 ether, "the surplus is locked");
+        assertEq(wit.balanceOf(artist), artistBefore, "the artist wallet receives nothing");
+        who; // silence unused
+    }
+
+    /// sweepUnsold is permissionless on purpose: its only destination is the lock.
+    function test_anyone_may_sweep_into_the_lock() public {
+        _cappedBuyers(4);
+        vm.warp(sale.clockEnds());
+        vm.prank(carol);
+        sale.sweepUnsold();
+        assertEq(wit.balanceOf(reserve), 5_750_000 ether);
+    }
+
+    /// The claim gate: a backer must not be able to claim before the artist can seed the pool, or they
+    /// could first-fund a WIT/cETH pool at a ratio of their own choosing and set the opening price.
+    function test_claims_are_shut_until_the_artist_opens_them() public {
+        address[] memory who = _cappedBuyers(4);
+        vm.warp(sale.clockEnds());
+        assertTrue(sale.succeeded());
+        assertFalse(sale.claimsLive(), "a closed sale does not mean claimable");
+
+        vm.prank(who[0]);
+        vm.expectRevert(WitnessSale.ClaimsNotOpen.selector);
+        sale.claim();
+
+        vm.prank(artist);
+        sale.openClaims();
+        assertTrue(sale.claimsLive());
+        vm.prank(who[0]);
+        sale.claim();
+        assertEq(wit.balanceOf(who[0]), 625_000 ether);
+    }
+
+    /// openClaims is artist-only, one-way, and needs a success. It can never DELAY claims.
+    function test_openClaims_is_bounded() public {
+        vm.prank(carol);
+        vm.expectRevert(WitnessSale.NotArtist.selector);
+        sale.openClaims();
+
+        vm.prank(artist);
+        vm.expectRevert(WitnessSale.NotSucceeded.selector);
+        sale.openClaims();
+
+        _cappedBuyers(4);
+        vm.warp(sale.clockEnds());
+        vm.prank(artist);
+        sale.openClaims();
+        vm.prank(artist);
+        vm.expectRevert(WitnessSale.AlreadyDone.selector);
+        sale.openClaims();
+    }
+
+    /// An absent artist cannot strand anyone: the grace opens claims with no action from them.
+    function test_claims_open_on_their_own_after_the_grace() public {
+        address[] memory who = _cappedBuyers(4);
+        vm.warp(sale.clockEnds());
+        assertEq(sale.claimsOpenIn(), GRACE, "the wait is exactly the published grace");
+
+        vm.warp(sale.closedAt() + GRACE - 1);
+        assertFalse(sale.claimsLive());
+        vm.warp(block.timestamp + 1);
+        assertTrue(sale.claimsLive());
+        assertEq(sale.claimsOpenIn(), 0);
+
+        vm.prank(who[0]);
+        sale.claim();
+    }
+
+    /// The seeding number is the launch's one hand-entered value and the only mistake no contract here
+    /// can catch. It is now readable from the sale itself, so it can be checked instead of remembered.
+    function test_the_seeding_number_is_published_on_chain() public {
+        assertEq(sale.POOL_RATE_PER_ETH(), 2_000_000 ether);
+        assertEq(sale.openPremiumBps(), 12500, "the 1.25x claim is verifiable from chain state");
+        assertEq(sale.poolPairing(), 0, "nothing raised, nothing to pair");
+
+        _cappedBuyers(4); // 1 ETH
+        assertEq(sale.poolPairing(), 2_000_000 ether, "pair exactly this, not the amount sold");
+        assertEq((sale.raised() * sale.WIT_PER_ETH()) / 1 ether, 2_500_000 ether, "sold is deliberately more");
+
+        vm.prank(alice);
+        sale.buy{value: 0.25 ether}();
+        assertEq(sale.poolPairing(), 2_500_000 ether, "it tracks a clock close too, not just the cap");
+    }
+
+    /// A pool rate at or above the sale rate would open the curve at or below backer entry.
+    function test_constructor_refuses_a_pool_rate_that_erases_the_premium() public {
+        vm.expectRevert(WitnessSale.BadConfig.selector);
+        new WitnessSale(address(wit), artist, WIT_PER_ETH, SOFT, HARD, CLOCK, FAIL_AFTER, 0, reserve, GRACE, WIT_PER_ETH);
+        vm.expectRevert(WitnessSale.BadConfig.selector);
+        new WitnessSale(address(wit), artist, WIT_PER_ETH, SOFT, HARD, CLOCK, FAIL_AFTER, 0, reserve, GRACE, 0);
+    }
+
+    /// witOwed must report nothing owed after a failed raise, where the artist has taken the WIT back.
+    function test_witOwed_is_zero_after_a_failure() public {
+        vm.prank(alice);
+        sale.buy{value: 0.2 ether}();
+        assertGt(sale.witOwed(alice), 0);
+
+        vm.warp(sale.FAIL_DEADLINE());
+        assertTrue(sale.failed());
+        assertEq(sale.witOwed(alice), 0, "a failed raise owes nobody any WIT");
+    }
+
 }
 
 /// @dev One actor, many addresses. Proves PER_WALLET_CAP is per address rather than per person.

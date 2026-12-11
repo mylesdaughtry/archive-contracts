@@ -48,7 +48,10 @@ interface IWitnessToken {
 ///
 ///         What the contract does NOT enforce — the ARTIST'S COMMITMENTS, verifiable on-chain once
 ///         done, not guarantees in code (see WITNESS-SPEC.md §11):
-///         - That the SEED is wrapped and paired 100% into the WIT/cETH pool and the LP time-locked.
+///         - That the SEED is deployed as published. NOTE: this contract predates the backer sale, and the
+///           seed is NO LONGER paired 100% into the pool. The sale sells part of it, the pool is paired at
+///           2,000,000 WIT per raised ETH, and the remainder is timelocked. See DeployWitnessSale.s.sol,
+///           which is authoritative; pairing 100% would open the pool below backer entry.
 ///           authorizeSeed hands the seed to the artist as the public token; pairing + locking are
 ///           pool-native steps the artist performs afterward.
 ///         - The drip schedule (which FDV unlocks which tranche). advanceAirdrop is artist-only with

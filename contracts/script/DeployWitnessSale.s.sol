@@ -3,6 +3,7 @@ pragma solidity 0.8.36;
 
 import {Script, console2} from "forge-std/Script.sol";
 import {WitnessSale} from "../src/WitnessSale.sol";
+import {WitnessReserve} from "../src/WitnessReserve.sol";
 
 interface IWitMin {
     function transfer(address to, uint256 amount) external returns (bool);
@@ -27,7 +28,7 @@ interface IWitMin {
 ///           hard cap         3.3 ETH -> closes the sale instantly (overshoot partially filled + refunded)
 ///           clock            24 hours after the milestone
 ///           fail deadline    24 hours from deploy; milestone never reached -> everyone refunds in full
-///           per-wallet cap   0.25 ETH -> max 500,000 WIT (2.38% of supply) per backer
+///           per-wallet cap   0.25 ETH -> max 625,000 WIT (2.98% of supply) per backer
 ///
 ///         WHAT THE NUMBERS IMPLY (asserted below so a changed constant cannot ship quietly):
 ///           - 4 capped wallets reach the milestone; a 14th closes the cap (3.3 / 0.25 = 13.2).
@@ -47,6 +48,9 @@ interface IWitMin {
 ///
 ///         AFTER a successful close (artist, off this script -- needs a confidential-AMM client):
 ///           1. withdraw() -> the raised ETH.
+///           1b. Call sale.openClaims() ONLY after the pool is seeded. Until then backers cannot claim,
+///              which stops one of them first-funding a WIT/cETH pool at a ratio of their choosing before
+///              you do. If you never call it, claims open on their own CLAIM_GRACE after the close.
 ///           2. Pair that ETH with raised * 2,000,000 WIT and add it as pool liquidity. NOT the sold amount:
 ///              seeding at the lower POOL_RATE_PER_ETH is exactly what puts the open price 1.25x above what
 ///              backers paid. Seed too MUCH WIT and the curve opens below their entry, leaving every backer
@@ -70,6 +74,12 @@ contract DeployWitnessSale is Script {
     uint256 constant CLOCK = 24 hours;              // window after the milestone
     uint256 constant FAIL_AFTER = 24 hours;         // milestone missed by here -> refunds
     uint256 constant PER_WALLET_CAP = 0.25 ether;   // max per backer
+    /// @dev How long the unsold remainder stays locked. Matches the 6-month LP lock already planned.
+    uint256 constant RESERVE_LOCK = 180 days;
+    /// @dev How long after close claims open on their own if the artist has not opened them. The artist
+    ///      needs this window to withdraw, wrap and seed the pool: a backer claiming before the pool exists
+    ///      could first-fund a WIT/cETH pool at any ratio and set the opening price themselves.
+    uint256 constant CLAIM_GRACE = 72 hours;
 
     /// @dev The seed the artist holds for the launch (85% of the 21,000,000 cap). Sale + pool both draw on it.
     uint256 constant SEED_BUDGET = 17_850_000 ether;
@@ -84,6 +94,8 @@ contract DeployWitnessSale is Script {
         // families of wrong configurations (halve the price and halve every cap and they all still pass),
         // and integer division makes `SOFT_CAP / PER_WALLET_CAP == 4` true for anything up to 1.25 ETH.
         // IMD 4096947 finding 2.
+        require(RESERVE_LOCK == 180 days, "reserve lock is not 180 days");
+        require(CLAIM_GRACE == 72 hours, "claim grace is not 72 hours");
         require(WIT_PER_ETH == 2_500_000 ether, "price is not 2,500,000 WIT per ETH");
         require(POOL_RATE_PER_ETH == 2_000_000 ether, "pool rate is not 2,000,000 WIT per ETH");
         require(SOFT_CAP == 1 ether, "milestone is not 1 ETH");
@@ -129,9 +141,18 @@ contract DeployWitnessSale is Script {
 
         vm.startBroadcast();
 
+        // The timelock FIRST, because the sale binds to it immutably. Without this the sale's "the artist's
+        // only WIT is timelocked" claim is just text: a sub-cap close would return the unsold WIT to an
+        // ordinary wallet, unlocked, and the larger the shortfall the larger that balance.
+        WitnessReserve reserve = new WitnessReserve(WIT, ARTIST, RESERVE_LOCK);
+
         WitnessSale sale = new WitnessSale(
-            WIT, ARTIST, WIT_PER_ETH, SOFT_CAP, HARD_CAP, CLOCK, FAIL_AFTER, PER_WALLET_CAP
+            WIT, ARTIST, WIT_PER_ETH, SOFT_CAP, HARD_CAP, CLOCK, FAIL_AFTER, PER_WALLET_CAP,
+            address(reserve), CLAIM_GRACE, POOL_RATE_PER_ETH
         );
+        require(sale.RESERVE() == address(reserve), "sale is not bound to the reserve");
+        require(sale.POOL_RATE_PER_ETH() == POOL_RATE_PER_ETH, "pool rate not published on the sale");
+        require(sale.openPremiumBps() == 12500, "the published premium is not 1.25x");
 
         // Fund it in the same run so the sale is never live-but-unbuyable.
         if (held >= required) {
@@ -143,6 +164,8 @@ contract DeployWitnessSale is Script {
         vm.stopBroadcast();
 
         console2.log("WitnessSale      ", address(sale));
+        console2.log("WitnessReserve   ", address(reserve));
+        console2.log("  reserve unlocks ", reserve.unlockAt());
         console2.log("WIT required     ", required);
         console2.log("funded with      ", IWitMin(WIT).balanceOf(address(sale)));
         console2.log("fail deadline    ", sale.FAIL_DEADLINE());

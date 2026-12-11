@@ -8,13 +8,18 @@ interface IERC20Min {
 
 /// @title  WitnessReserve — a one-way timelock for the WIT the launch did not deploy.
 ///
-/// @notice WHY THIS EXISTS. The backer sale sells WIT at a fixed price and the pool is seeded with an equal
-///         amount, so whatever the raise does not consume stays with the artist:
+/// @notice WHY THIS EXISTS. The backer sale sells WIT at 2,500,000 per ETH while the pool is seeded at the
+///         LOWER rate of 2,000,000 per raised ETH, which is what opens the curve 1.25x above backer entry.
+///         Whatever neither consumes is the remainder:
 ///
-///             reserve = 17,850,000 - 2 * (raised * WIT_PER_ETH)
+///             reserve = 17,850,000 - raised * (2,500,000 + 2,000,000)
 ///
-///         That remainder is LARGER when the raise is weaker (about 4,650,000 at a full 3.3 ETH close, about
-///         13,850,000 if the sale only reaches the 1 ETH milestone). Either way it is a visible, unlocked,
+///         That is 3,000,000 at a full 3.3 ETH close and 13,350,000 if the sale only reaches the 1 ETH
+///         milestone: LARGER when the raise is weaker. An earlier version of this header assumed the pool
+///         was paired at the SALE rate and published 4,650,000 and 13,850,000, neither of which matched the
+///         deploy script's own assertion. Seeding "an equal amount" is the overseed the deploy script warns
+///         about: it erases the premium and opens the curve at backer entry instead of above it. Either way
+///         the remainder is a visible,
 ///         eight-figure balance in one wallet, and holders cannot tell an undeployed remainder apart from a
 ///         team allocation waiting to be sold. This contract removes the question: the WIT goes in, and it
 ///         provably cannot come out before a published date.
@@ -48,6 +53,9 @@ contract WitnessReserve {
     address public immutable BENEFICIARY;
     /// @notice A dead address. Retired WIT lands here: unspendable, though still part of totalSupply.
     address public constant GRAVE = 0x000000000000000000000000000000000000dEaD;
+    /// @notice The furthest ahead extend() may push the deadline in one call, so a mistyped timestamp
+    ///         cannot lock the balance past any human horizon. Repeated calls can still extend forever.
+    uint256 public constant MAX_EXTENSION = 3650 days;
 
     /// @notice Releases are impossible before this timestamp. Can only ever be pushed later.
     uint256 public unlockAt;
@@ -60,6 +68,7 @@ contract WitnessReserve {
     error NotBeneficiary();
     error StillLocked(uint256 unlocksAt);
     error NotLater();
+    error TooFar();
     error ZeroValue();
     error TransferFailed();
 
@@ -109,6 +118,13 @@ contract WitnessReserve {
     ///         published deadline is the earliest the reserve can ever move.
     function extend(uint256 newUnlockAt) external onlyBeneficiary {
         if (newUnlockAt <= unlockAt) revert NotLater();
+        // Also must be in the FUTURE. After unlock, any date between the old deadline and now satisfies
+        // "later" while locking nothing: the call would emit Extended and release() would still work in the
+        // same block, so anyone watching the event for a relock would be reading a lie.
+        if (newUnlockAt <= block.timestamp) revert NotLater();
+        // A mistyped millisecond timestamp would otherwise lock the balance for tens of thousands of years
+        // with no owner, no pause and no rescue. retire() would be the only exit left.
+        if (newUnlockAt > block.timestamp + MAX_EXTENSION) revert TooFar();
         emit Extended(unlockAt, newUnlockAt);
         unlockAt = newUnlockAt;
     }

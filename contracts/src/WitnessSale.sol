@@ -12,8 +12,16 @@ interface IERC20Min {
 ///         curve the price move per buy is ~(1 + buy/depth)^2. Depth is real cETH, and with a dust seed the
 ///         first buyer takes most of the supply (a $29 pool hands ~82% of supply to a $1,000 buy). No contract
 ///         or curve trick fixes that — only depth does. This sale raises that depth from backers at ONE FIXED
-///         PRICE (no slippage, no snipe race), and the ETH it raises becomes the pool's cETH side. Buyers here
-///         pay the same price the pool later opens at, so nobody is underwater at open.
+///         PRICE (no slippage, and nothing to gain by being earlier in the queue), and the ETH it raises
+///         becomes the pool's cETH side. Backers pay 2,500,000 WIT per ETH while the pool is seeded at
+///         2,000,000 per raised ETH, so the curve OPENS 1.25x ABOVE what backers paid. That premium is the
+///         reward for funding a pool that did not exist yet, and it is funded from the artist's reserve,
+///         not from the pool, so the public float is untouched by it.
+///
+///         WHAT THE PREMIUM IS NOT. It is a mark, not an exit guarantee. Backers collectively hold 1.25x as
+///         much WIT as the pool's WIT side, so if they all sell into the pool the price falls below their
+///         entry well before the last of them is out. Being up 1.25x at open is true of the quoted price,
+///         not of everyone's realisable exit.
 ///
 ///         SHAPE OF THE RAISE (the artist's published mechanic):
 ///           - SOFT_CAP (the "launch milestone"): once raised >= SOFT_CAP the launch is viable, and crossing it
@@ -24,10 +32,18 @@ interface IERC20Min {
 ///           - FAIL_DEADLINE: if the soft cap is NEVER reached by then, the sale has failed and every buyer can
 ///             refund in full. Without this, a raise that stalls would strand everyone's ETH forever.
 ///
-/// @dev    POWERS. There is no owner, no pause, no price change, no mint, no ability to take buyers' ETH except
-///         after a successful close, and no ability to touch the WIT except to recover it after a failure. Every
-///         parameter is immutable and set at deploy. The artist cannot extend the clock, raise the cap, or change
-///         the price — the only artist actions are `withdraw` (after success) and `recover` (after failure).
+/// @dev    POWERS. There is no owner, no pause, no price change and no mint. Every parameter is immutable and
+///         set at deploy: the artist cannot extend the clock, raise the cap, or change the price. The artist
+///         actions are exactly three, and this is the complete list:
+///
+///           withdraw()    after a success, once. Takes the raised ETH, to be paired into the pool.
+///           recover()     after a FAILURE only. Takes the WIT back, when the sale owes it to nobody.
+///           openClaims()  after a success. Opens claims early, and can only ever bring them FORWARD.
+///
+///         sweepUnsold() is NOT an artist power: it is permissionless, and it can only move WIT to the
+///         immutable RESERVE timelock. An earlier version of this header listed two actions and omitted the
+///         sweep while it paid the artist's own wallet, which made the "no artist allocation" claim below
+///         untrue for any raise that closed under the cap.
 ///
 ///         WHAT THIS CONTRACT CANNOT DO — READ THIS. It cannot seed the pool for you. A confidential LP add
 ///         requires a zk proof, which is generated client-side; no contract can produce one. So after a
@@ -48,13 +64,22 @@ interface IERC20Min {
 ///         THE 1% EARMARK. 210,000 WIT is set aside for Tacit's founder, who built the ConfidentialPool
 ///         (0x000000000Ed1eabD231Be41d93b719056F7febFC) that WITNESS trades on, published at
 ///         github.com/z0r0z/tacit. It is a gift for the rail, not a fee, not owed, and not requested. As of this deploy it is UNSENT and
-///         sits inside the reserve above: no recipient address has been confirmed by the recipient, and
-///         this project does not hardcode an address inferred from a social profile. It moves only once
-///         they confirm where, or not at all. Stated here so the commitment is public and checkable
-///         against the reserve balance rather than living in a post somewhere.
+///         held OUTSIDE the reserve, in the artist's wallet, precisely so it can still move: no recipient
+///         address has been confirmed by the recipient, and this project does not hardcode an address
+///         inferred from a social profile. Keeping it inside the timelock would mean it could only ever
+///         reach the artist, and only after the unlock date, which is not a gift to anyone else. The cost
+///         of that choice, stated plainly: this 210,000 is NOT timelocked and is an unlocked balance until
+///         it is sent. It is a stated intention backed by nothing but this paragraph.
 ///
-///         THERE IS NO ARTIST ALLOCATION. Not vested, not locked, not deferred. Zero. The artist's only
-///         WIT is the reserve line above, which exists to pair future liquidity and is timelocked.
+///         THERE IS NO ARTIST ALLOCATION. Not vested, not locked, not deferred. Zero. The reserve line is
+///         swept into a WitnessReserve timelock by sweepUnsold, which no one can redirect, plus the 210,000
+///         earmark and the WIT being paired into the pool, both of which pass through the artist's wallet
+///         to do their job.
+///
+///         The honest exception: see trust assumption 1. If the artist buys through their own wallets they
+///         hold backer WIT like any other backer, unlocked, and nothing on chain distinguishes that from a
+///         subscribed raise. "No artist allocation" is true of the contract's design and conditional on the
+///         artist not buying their own sale.
 ///
 ///         TWO MORE TRUST ASSUMPTIONS, stated because the guarantees above are not unconditional (IMD
 ///         4096947, findings 4 and 5):
@@ -62,9 +87,17 @@ interface IERC20Min {
 ///           1. THE REFUND IS NOT UNCONDITIONAL. `raised` counts ETH from any address, and `withdraw` pays
 ///              the whole balance to ARTIST. So the artist can cross SOFT_CAP from their own fresh wallets
 ///              at gas-only cost: their ETH returns to them through `withdraw`, while crossing the cap
-///              permanently disables `failed()` and removes every outside backer's refund. Blocking this on
-///              chain needs an allow-list, which this sale deliberately does not have. Backers are trusting
-///              the artist not to fake a raise, exactly as they trust them to seed the pool correctly.
+///              permanently disables `failed()` and removes every outside backer's refund. Three things
+///              this means that are easy to miss:
+///                - The cost is only the SHORTFALL, not the soft cap, and it can be paid in the last block
+///                  before FAIL_DEADLINE, when no backer can react because there is no exit while open.
+///                - ANYONE can do it, not just the artist. A third party who wants the raise to go through
+///                  pays the gap and takes every other backer's refund away with it.
+///                - Those wallets also CLAIM. They hold backer WIT, unlocked, and on chain this is
+///                  indistinguishable from a genuine raise. It is no extra WIT for the artist, since the
+///                  same WIT would return through sweepUnsold on a failure, but it is an allocation in all
+///                  but name and it is why the "no artist allocation" line above carries a condition.
+///              Blocking this on chain needs an allow-list, which this sale deliberately does not have.
 ///           2. PER_WALLET_CAP IS PER ADDRESS, NOT PER PERSON. `buy` accepts contract callers and the cap is
 ///              keyed on msg.sender, so one actor can fill the entire hard cap from throwaway addresses in a
 ///              single transaction. The cap stops a lazy whale, not a determined sybil. It is a spreading
@@ -93,8 +126,30 @@ contract WitnessSale {
     /// @notice Max a single ADDRESS may contribute. 0 = no cap. This spreads the raise across more wallets;
     ///         it does NOT stop one actor using many addresses (see trust assumption 2 in the header).
     uint256 public immutable PER_WALLET_CAP;
+    /// @notice WIT to pair into the pool per RAISED ETH. The sale never spends this: it is informational,
+    ///         published here because seeding is a hand-entered step and was the launch's one number that
+    ///         lived nowhere checkable. A comment in a script cannot be read by a backer, an explorer or a
+    ///         verifier; an immutable can. Pair exactly poolPairing() and the curve opens where promised.
+    uint256 public immutable POOL_RATE_PER_ETH;
+    /// @notice Where sweepUnsold sends the surplus: a WitnessReserve timelock, NOT the artist's wallet.
+    ///         Without this the "the artist's only WIT is timelocked" claim in the header is simply false,
+    ///         because a sub-cap close returns the unsold WIT unlocked and spendable at once.
+    address public immutable RESERVE;
+    /// @notice How long after the sale closes claims open on their own, if the artist has not opened them.
+    ///         Claims must NOT open the instant the sale closes: the artist still has to withdraw, wrap and
+    ///         seed the pool by hand, and a backer holding public WIT before that can first-fund a WIT/cETH
+    ///         pool at any ratio they like and set the opening price themselves. The grace is the backstop
+    ///         that stops this becoming a power: the artist can only ever bring claims FORWARD, never delay
+    ///         them past this, so nobody's WIT can be held hostage.
+    uint256 public immutable CLAIM_GRACE;
 
     // ───────────────────────── state ─────────────────────────
+
+    /// @notice When the hard cap filled, or 0 if it never did. Needed because a cap close has no other
+    ///         timestamp: the clock may still be running, so clockEnds is not when the sale actually ended.
+    uint256 public cappedAt;
+    /// @notice The artist has seeded the pool and opened claims early. One-way, and bounded by CLAIM_GRACE.
+    bool public claimsOpened;
 
     /// @notice Total ETH contributed (never exceeds HARD_CAP).
     uint256 public raised;
@@ -120,6 +175,8 @@ contract WitnessSale {
     event Refunded(address indexed buyer, uint256 weiOut);
     event Withdrawn(address indexed artist, uint256 weiOut);
     event Recovered(address indexed artist, uint256 wit);
+    event Swept(address indexed reserve, uint256 wit);
+    event ClaimsOpened(uint256 at);
 
     // ───────────────────────── errors ─────────────────────────
 
@@ -133,6 +190,7 @@ contract WitnessSale {
     error NotSucceeded();
     error NotFailed();
     error AlreadyDone();
+    error ClaimsNotOpen();
     error NothingToClaim();
     error TransferFailed();
 
@@ -159,10 +217,17 @@ contract WitnessSale {
         uint256 hardCap,
         uint256 clock,
         uint256 failAfter,
-        uint256 perWalletCap
+        uint256 perWalletCap,
+        address reserve,
+        uint256 claimGrace,
+        uint256 poolRatePerEth
     ) {
         // Every one of these would otherwise produce a sale that cannot close correctly.
         if (wit == address(0) || artist == address(0)) revert BadConfig();
+        if (reserve == address(0) || claimGrace == 0) revert BadConfig();
+        // The pool must be paired BELOW the sale rate, or the curve opens at or under backer entry and the
+        // premium this whole design exists for is gone.
+        if (poolRatePerEth == 0 || poolRatePerEth >= witPerEth) revert BadConfig();
         if (witPerEth == 0 || softCap == 0) revert BadConfig();
         if (hardCap < softCap) revert BadConfig();
         if (clock == 0 || failAfter == 0) revert BadConfig();
@@ -174,6 +239,9 @@ contract WitnessSale {
         CLOCK = clock;
         FAIL_DEADLINE = block.timestamp + failAfter;
         PER_WALLET_CAP = perWalletCap;
+        RESERVE = reserve;
+        CLAIM_GRACE = claimGrace;
+        POOL_RATE_PER_ETH = poolRatePerEth;
     }
 
     // ───────────────────────── views ─────────────────────────
@@ -212,11 +280,48 @@ contract WitnessSale {
         return clockEnds - block.timestamp;
     }
 
-    /// @notice WIT still owed to `who` if the sale succeeds. Zero once they have claimed, so an integrator
-    ///         summing this across buyers gets the real outstanding liability rather than the lifetime total.
+    /// @notice WIT still owed to `who` if the sale succeeds. Zero once they have claimed, and zero after a
+    ///         failed raise, where nothing is owed to anyone and the artist has taken the WIT back. Summing
+    ///         it across buyers therefore gives the real outstanding liability in every state.
     function witOwed(address who) public view returns (uint256) {
-        if (claimed[who]) return 0;
+        if (claimed[who] || failed()) return 0;
         return (contributed[who] * WIT_PER_ETH) / 1 ether;
+    }
+
+    /// @notice Exactly how much WIT to pair against the raised ETH when seeding the pool. Read this rather
+    ///         than recomputing it: a clock close lands on an arbitrary `raised`, and getting it wrong is
+    ///         the one mistake no contract here can catch. Seeding MORE opens the curve below what backers
+    ///         paid and puts every one of them underwater; seeding less overshoots the intended price.
+    function poolPairing() public view returns (uint256) {
+        return (raised * POOL_RATE_PER_ETH) / 1 ether;
+    }
+
+    /// @notice The premium the curve opens at, in basis points over backer entry (12500 = 1.25x). Lets
+    ///         anyone verify the published claim from chain state instead of taking the docs' word.
+    function openPremiumBps() external view returns (uint256) {
+        if (POOL_RATE_PER_ETH == 0) return 0;
+        return (WIT_PER_ETH * 10000) / POOL_RATE_PER_ETH;
+    }
+
+    /// @notice When the sale actually ended: the moment the cap filled, or the clock expiring. 0 while open.
+    function closedAt() public view returns (uint256) {
+        if (!succeeded()) return 0;
+        return cappedAt != 0 ? cappedAt : clockEnds;
+    }
+
+    /// @notice Whether claims are live. Not the same as succeeded(): see CLAIM_GRACE for why claiming the
+    ///         instant the sale closes would let a backer set the pool's opening price before the artist can.
+    function claimsLive() public view returns (bool) {
+        if (!succeeded()) return false;
+        return claimsOpened || block.timestamp >= closedAt() + CLAIM_GRACE;
+    }
+
+    /// @notice Seconds until claims open on their own, 0 once they are live.
+    function claimsOpenIn() external view returns (uint256) {
+        if (claimsLive()) return 0;
+        if (!succeeded()) return CLAIM_GRACE;
+        uint256 at = closedAt() + CLAIM_GRACE;
+        return at > block.timestamp ? at - block.timestamp : 0;
     }
 
     // ───────────────────────── buy ─────────────────────────
@@ -241,6 +346,8 @@ contract WitnessSale {
         raised += take;
         contributed[msg.sender] += take;
 
+        if (cappedAt == 0 && raised >= HARD_CAP) cappedAt = block.timestamp; // the sale ended here
+
         // The milestone starts the clock once and only once; later buys never extend it.
         if (clockEnds == 0 && raised >= SOFT_CAP) {
             clockEnds = block.timestamp + CLOCK;
@@ -260,8 +367,20 @@ contract WitnessSale {
     // ───────────────────────── settle ─────────────────────────
 
     /// @notice After a successful close, take your WIT at the fixed price.
-    function claim() external noReentry {
+    /// @notice Artist: the pool is seeded, so let backers claim now rather than waiting out CLAIM_GRACE.
+    ///         This is the ONLY thing this call can do. It cannot delay claims, cannot move WIT, and cannot
+    ///         be undone, so the worst an absent or hostile artist achieves is making everyone wait out the
+    ///         grace period that was published before a single ETH was raised.
+    function openClaims() external {
+        if (msg.sender != ARTIST) revert NotArtist();
         if (!succeeded()) revert NotSucceeded();
+        if (claimsOpened) revert AlreadyDone();
+        claimsOpened = true;
+        emit ClaimsOpened(block.timestamp);
+    }
+
+    function claim() external noReentry {
+        if (!claimsLive()) revert ClaimsNotOpen();
         if (claimed[msg.sender]) revert AlreadyDone();
         uint256 amount = witOwed(msg.sender);
         if (amount == 0) revert NothingToClaim();
@@ -307,10 +426,12 @@ contract WitnessSale {
         emit Recovered(ARTIST, amount);
     }
 
-    /// @notice Artist: sweep WIT left over because the sale closed below the hard cap. Only after success, and
-    ///         only the surplus above what every buyer is still owed, so claims can never be starved.
+    /// @notice Sweep the WIT left over because the sale closed below the hard cap, INTO THE TIMELOCK. Only
+    ///         after success, and only the surplus above what every buyer is still owed, so claims can never
+    ///         be starved. It pays RESERVE, never the artist's wallet: the weaker the raise the larger this
+    ///         surplus is, and sending it to an ordinary wallet is what made the header's "timelocked" claim
+    ///         false. Permissionless on purpose, since it can only ever move WIT to one immutable lock.
     function sweepUnsold() external noReentry {
-        if (msg.sender != ARTIST) revert NotArtist();
         if (!succeeded()) revert NotSucceeded();
         // Only what is STILL owed, i.e. the claims not yet taken. Using the lifetime `raised` here would
         // double-count every claim already paid out and strand that much WIT permanently.
@@ -318,8 +439,8 @@ contract WitnessSale {
         uint256 held = WIT.balanceOf(address(this));
         if (held <= owed) revert NothingToClaim();
         uint256 surplus = held - owed; // every unclaimed buyer stays fully covered
-        if (!WIT.transfer(ARTIST, surplus)) revert TransferFailed();
-        emit Recovered(ARTIST, surplus);
+        if (!WIT.transfer(RESERVE, surplus)) revert TransferFailed();
+        emit Swept(RESERVE, surplus);
     }
 
     function _send(address to, uint256 amount) private {

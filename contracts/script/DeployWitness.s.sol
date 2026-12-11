@@ -26,8 +26,13 @@ import {Witness} from "../src/Witness.sol";
 ///
 ///         AFTER deploy (artist, off this script -- they need a confidential-AMM client):
 ///           1. authorizeSeed()  -> receive 17,850,000 WIT (public token).
-///           2. wrap it into a note, then createPair(ASSET_ID, cETH, 200, SKIM_PREFIX, SKIM_X, 5000) and add
-///              100% as liquidity (2% swap fee: 1% stays LP, 1% skimmed; of the skim 0.75% Archive / 0.25%
+///           2. DO NOT PAIR 100%. That instruction predates the backer sale and following it now opens the
+///              pool roughly 14% BELOW what backers paid, leaving every one of them underwater at open.
+///              The launch's seeding number lives in DeployWitnessSale.s.sol: pair exactly
+///              `raised * 2,000,000` WIT (POOL_RATE_PER_ETH), which is 6,600,000 at a full 3.3 ETH raise,
+///              and sweep the remainder into the WitnessReserve timelock. Wrap that amount into a note,
+///              then createPair(ASSET_ID, cETH, 200, SKIM_PREFIX, SKIM_X, 5000) and add it as liquidity
+///              (2% swap fee: 1% stays LP, 1% skimmed; of the skim 0.75% Archive / 0.25%
 ///              rev, split off-chain from the one skim key). The recipient MUST be a valid compressed pubkey
 ///              the artist controls -- a zero / off-curve key leaves the pool unfundable (re-audit A).
 ///           3. time-lock the LP (6 months, relockable). To make the lock VERIFIABLE, lock the LP-share note

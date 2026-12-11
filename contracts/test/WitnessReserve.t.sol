@@ -40,7 +40,9 @@ contract WitnessReserveTest is Test {
     address stranger = address(0x5721A6E);
 
     uint256 constant LOCK = 180 days; // matches the 6-month LP lock
-    uint256 constant AMOUNT = 4_650_000 ether; // the reserve at a full 3.3 ETH raise
+    uint256 constant AMOUNT = 3_000_000 ether; // the reserve at a full 3.3 ETH raise:
+    // 17,850,000 - 3.3*(2,500,000 sale + 2,000,000 pool). The old 4,650,000 assumed the pool was
+    // paired at the SALE rate, which is the overseed that would erase the 1.25x premium.
 
     function setUp() public {
         vm.warp(1_800_000_000);
@@ -168,6 +170,31 @@ contract WitnessReserveTest is Test {
         vm.prank(artist);
         vm.expectRevert(WitnessReserve.NotLater.selector);
         res.extend(block.timestamp);
+    }
+
+    /// IMD round 2: after unlock, a date between the old deadline and now satisfied "later" while locking
+    /// nothing, emitting Extended and still allowing release in the same block.
+    function test_extend_refuses_a_date_already_in_the_past() public {
+        uint256 original = res.unlockAt();
+        vm.warp(original + 100 days);
+
+        vm.prank(artist);
+        vm.expectRevert(WitnessReserve.NotLater.selector);
+        res.extend(original + 1 days); // later than unlockAt, but already behind us
+
+        assertTrue(res.unlocked(), "still unlocked, and honestly so");
+    }
+
+    /// A mistyped millisecond timestamp would otherwise lock the balance for tens of thousands of years,
+    /// with retire() as the only way out.
+    function test_extend_refuses_an_absurd_horizon() public {
+        vm.prank(artist);
+        vm.expectRevert(WitnessReserve.TooFar.selector);
+        res.extend(1_800_000_000_000); // the deploy timestamp in milliseconds
+
+        uint256 ceiling = block.timestamp + res.MAX_EXTENSION(); // read first: it would eat the prank
+        vm.prank(artist);
+        res.extend(ceiling); // the ceiling itself is fine
     }
 
     function test_extend_is_beneficiary_only() public {
