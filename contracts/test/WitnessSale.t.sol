@@ -52,7 +52,8 @@ contract WitnessSaleTest is Test {
     address carol = makeAddr("carol");
 
     // The production configuration, so these tests exercise exactly what gets deployed.
-    uint256 constant WIT_PER_ETH = 2_000_000 ether; // 1 ETH = 2,000,000 WIT
+    uint256 constant WIT_PER_ETH = 2_500_000 ether; // 1 ETH = 2,500,000 WIT for backers
+    uint256 constant POOL_RATE = 2_000_000 ether;    // the pool is seeded lower, so the curve opens 1.25x up
     uint256 constant SOFT = 1 ether;                 // launch milestone -> starts the clock
     uint256 constant HARD = 3.3 ether;               // backer sale closes
     uint256 constant CLOCK = 24 hours;               // window after the milestone
@@ -83,8 +84,8 @@ contract WitnessSaleTest is Test {
     // ───────────── config ─────────────
 
     function test_witRequired_covers_a_full_subscription() public view {
-        // 3.3 ETH at 2M WIT/ETH = 6,600,000 WIT
-        assertEq(sale.witRequired(), 6_600_000 ether);
+        // 3.3 ETH at 2.5M WIT/ETH = 8,250,000 WIT
+        assertEq(sale.witRequired(), 8_250_000 ether);
         assertTrue(sale.funded());
     }
 
@@ -122,7 +123,7 @@ contract WitnessSaleTest is Test {
         sale.buy{value: 0.5 ether}();
         assertEq(sale.raised(), 0.5 ether);
         assertEq(sale.contributed(alice), 0.5 ether);
-        assertEq(sale.witOwed(alice), 1_000_000 ether); // 0.5 * 2M
+        assertEq(sale.witOwed(alice), 1_250_000 ether); // 0.5 * 2.5M
         assertEq(sale.clockEnds(), 0, "below the milestone: no clock yet");
         assertTrue(sale.isOpen());
     }
@@ -208,19 +209,30 @@ contract WitnessSaleTest is Test {
     /// changed constant fails here rather than surfacing as wrong marketing after deploy.
     function test_production_configuration() public {
         WitnessSale s = _deploy(WALLET_CAP);
-        assertEq(s.WIT_PER_ETH(), 2_000_000 ether, "1 ETH = 2,000,000 WIT");
+        assertEq(s.WIT_PER_ETH(), 2_500_000 ether, "1 ETH = 2,500,000 WIT for backers");
         assertEq(s.SOFT_CAP(), 1 ether, "milestone");
         assertEq(s.HARD_CAP(), 3.3 ether, "sale closes");
         assertEq(s.CLOCK(), 24 hours, "window after the milestone");
         assertEq(s.PER_WALLET_CAP(), 0.25 ether, "per backer");
 
-        // A fully subscribed sale hands out 6,600,000 WIT; the pool is paired with the same amount, so
-        // 17,850,000 - 13,200,000 = 4,650,000 WIT stays as the reserve.
-        assertEq(s.witRequired(), 6_600_000 ether);
-        assertEq(17_850_000 ether - 2 * s.witRequired(), 4_650_000 ether, "reserve at a full raise");
+        // The pool is seeded at the LOWER rate, so the curve opens 1.25x above what backers paid. The
+        // premium is funded from the reserve, not from the pool, so the public float is untouched.
+        assertGt(s.WIT_PER_ETH(), POOL_RATE, "backers must not open underwater");
+        assertEq((s.WIT_PER_ETH() * 100) / POOL_RATE, 125, "backer premium is 1.25x");
 
-        // A capped backer gets 500,000 WIT = 2.38% of the 21,000,000 supply.
-        assertEq((WALLET_CAP * s.WIT_PER_ETH()) / 1 ether, 500_000 ether);
+        // A full raise sells 8,250,000 and pairs 6,600,000 into the pool, leaving 3,000,000 as the reserve.
+        assertEq(s.witRequired(), 8_250_000 ether);
+        uint256 poolPairing = (s.HARD_CAP() * POOL_RATE) / 1 ether;
+        assertEq(poolPairing, 6_600_000 ether, "public float is unchanged by the premium");
+        assertEq(17_850_000 ether - s.witRequired() - poolPairing, 3_000_000 ether, "reserve at a full raise");
+
+        // The reserve is a REMAINDER, not an allocation: a weak raise leaves far more of it behind.
+        uint256 weakSale = (1 ether * s.WIT_PER_ETH()) / 1 ether;
+        uint256 weakPool = (1 ether * POOL_RATE) / 1 ether;
+        assertEq(17_850_000 ether - weakSale - weakPool, 13_350_000 ether, "reserve if the sale only hits 1 ETH");
+
+        // A capped backer gets 625,000 WIT = 2.98% of the 21,000,000 supply.
+        assertEq((WALLET_CAP * s.WIT_PER_ETH()) / 1 ether, 625_000 ether);
 
         // It takes 4 capped wallets to reach the milestone, and a 14th to close the cap (3.3 / 0.25 = 13.2).
         assertEq(s.SOFT_CAP() / WALLET_CAP, 4);
@@ -242,7 +254,7 @@ contract WitnessSaleTest is Test {
         _succeed();
         vm.prank(alice);
         sale.claim();
-        assertEq(wit.balanceOf(alice), 2_000_000 ether);
+        assertEq(wit.balanceOf(alice), 2_500_000 ether);
 
         vm.prank(alice);
         vm.expectRevert(WitnessSale.AlreadyDone.selector);
@@ -250,7 +262,7 @@ contract WitnessSaleTest is Test {
 
         vm.prank(bob);
         sale.claim();
-        assertEq(wit.balanceOf(bob), 1_000_000 ether);
+        assertEq(wit.balanceOf(bob), 1_250_000 ether);
     }
 
     function test_claim_is_blocked_before_the_sale_succeeds() public {
@@ -286,8 +298,8 @@ contract WitnessSaleTest is Test {
     }
 
     function test_sweepUnsold_never_starves_a_pending_claim() public {
-        _succeed(); // raised 1.5 ETH -> owes 3,000,000 WIT; contract holds 6,600,000
-        uint256 owed = 3_000_000 ether;
+        _succeed(); // raised 1.5 ETH -> owes 3,750,000 WIT; contract holds 8,250,000
+        uint256 owed = 3_750_000 ether;
 
         vm.prank(artist);
         sale.sweepUnsold();
@@ -298,8 +310,8 @@ contract WitnessSaleTest is Test {
         sale.claim();
         vm.prank(bob);
         sale.claim();
-        assertEq(wit.balanceOf(alice), 2_000_000 ether);
-        assertEq(wit.balanceOf(bob), 1_000_000 ether);
+        assertEq(wit.balanceOf(alice), 2_500_000 ether);
+        assertEq(wit.balanceOf(bob), 1_250_000 ether);
         assertEq(wit.balanceOf(address(sale)), 0);
     }
 
@@ -376,7 +388,7 @@ contract WitnessSaleTest is Test {
         uint256 before = wit.balanceOf(artist);
         vm.prank(artist);
         sale.recover();
-        assertEq(wit.balanceOf(artist), before + 6_600_000 ether);
+        assertEq(wit.balanceOf(artist), before + 8_250_000 ether);
         assertEq(wit.balanceOf(address(sale)), 0);
 
         vm.prank(alice); // the buyer's refund is untouched by recover()

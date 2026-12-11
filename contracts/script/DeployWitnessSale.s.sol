@@ -18,7 +18,11 @@ interface IWitMin {
 ///         disagrees. Nothing is read from the environment except the signer.
 ///
 ///         THE CONFIGURATION (fixed-price backer raise):
-///           price            1 ETH = 2,000,000 WIT  ($0.00073/WIT at ETH $1,460, ~$15,330 open FDV)
+///           price            1 ETH = 2,500,000 WIT for backers. The pool is seeded at 2,000,000 WIT per
+///                            raised ETH, so the curve opens 1.25x above what backers paid: funding the
+///                            launch before it existed is worth 25% at open. That premium is funded out of
+///                            the artist's reserve, NOT out of the pool, so the public float and the open
+///                            FDV (~$15,330) are untouched by it.
 ///           soft cap         1 ETH   -> the launch milestone; crossing it STARTS the 24h clock
 ///           hard cap         3.3 ETH -> closes the sale instantly (overshoot partially filled + refunded)
 ///           clock            24 hours after the milestone
@@ -27,9 +31,11 @@ interface IWitMin {
 ///
 ///         WHAT THE NUMBERS IMPLY (asserted below so a changed constant cannot ship quietly):
 ///           - 4 capped wallets reach the milestone; a 14th closes the cap (3.3 / 0.25 = 13.2).
-///           - A full raise sells 6,600,000 WIT and needs the SAME amount paired into the pool, so
-///             17,850,000 - 13,200,000 = 4,650,000 WIT remains as the reserve. If 2 * witRequired ever
-///             exceeded the 17,850,000 seed budget the launch would be unfundable -- checked below.
+///           - A full raise sells 8,250,000 WIT and pairs 6,600,000 into the pool, leaving
+///             17,850,000 - 14,850,000 = 3,000,000 as the reserve. Raising the backer rate therefore
+///             SHRINKS the reserve rather than the public float. If sale + pool ever exceeded the
+///             17,850,000 seed budget the launch would be unfundable -- checked below.
+///           - A capped 0.25 ETH backer receives 625,000 WIT, 2.98% of the 21,000,000 supply.
 ///
 ///         FUNDING. A sale holding no WIT reverts every buy (Underfunded), so this script transfers
 ///         witRequired() from the broadcaster immediately after deploy. That means the artist must already
@@ -41,9 +47,11 @@ interface IWitMin {
 ///
 ///         AFTER a successful close (artist, off this script -- needs a confidential-AMM client):
 ///           1. withdraw() -> the raised ETH.
-///           2. Pair that ETH with an EQUAL WIT amount to the sold total and add it as pool liquidity. The
-///              equal split is what makes the open price match the sale price, so backers are not underwater
-///              at open, and what makes an immediate full dump return only half the raise.
+///           2. Pair that ETH with raised * 2,000,000 WIT and add it as pool liquidity. NOT the sold amount:
+///              seeding at the lower POOL_RATE_PER_ETH is exactly what puts the open price 1.25x above what
+///              backers paid. Seed too MUCH WIT and the curve opens below their entry, leaving every backer
+///              underwater; seed too little and the public buys a thinner float at a higher price. This
+///              number is the one hand-entered value in the whole launch, so check it twice.
 ///           3. Backers call claim() for their WIT. sweepUnsold() returns only the surplus above what is owed.
 contract DeployWitnessSale is Script {
     // ───────────────── pinned deployment constants ─────────────────
@@ -53,7 +61,10 @@ contract DeployWitnessSale is Script {
     /// @dev Receives the raised ETH on success, recovers the WIT on failure. MUST be the broadcaster.
     address constant ARTIST = 0xa20beb377b1c0326c62D0AF7F5a1a79F1DF54AbC;
 
-    uint256 constant WIT_PER_ETH = 2_000_000 ether; // 1 ETH = 2,000,000 WIT
+    uint256 constant WIT_PER_ETH = 2_500_000 ether; // 1 ETH = 2,500,000 WIT for backers
+    /// @dev The rate the POOL is seeded at, per raised ETH. Not used by the sale contract: it is the
+    ///      operational number for the hand-seeding step, pinned here so the 1.25x premium is checked.
+    uint256 constant POOL_RATE_PER_ETH = 2_000_000 ether;
     uint256 constant SOFT_CAP = 1 ether;            // launch milestone
     uint256 constant HARD_CAP = 3.3 ether;          // sale closes here
     uint256 constant CLOCK = 24 hours;              // window after the milestone
@@ -69,16 +80,23 @@ contract DeployWitnessSale is Script {
         require(HARD_CAP >= SOFT_CAP, "hard cap below the milestone");
         require(PER_WALLET_CAP != 0 && PER_WALLET_CAP <= SOFT_CAP, "wallet cap must not exceed the milestone");
 
-        // A fully subscribed sale owes this much WIT, and the pool needs the same again.
+        // A fully subscribed sale owes this much WIT; the pool is paired separately at POOL_RATE_PER_ETH.
         uint256 required = (HARD_CAP * WIT_PER_ETH) / 1 ether;
-        require(required == 6_600_000 ether, "witRequired drifted from 6,600,000");
-        require(2 * required <= SEED_BUDGET, "price too high: sale + pool exceed the seed budget");
-        require(SEED_BUDGET - 2 * required == 4_650_000 ether, "reserve drifted from 4,650,000");
+        uint256 poolPairing = (HARD_CAP * POOL_RATE_PER_ETH) / 1 ether;
+        require(required == 8_250_000 ether, "witRequired drifted from 8,250,000");
+        require(poolPairing == 6_600_000 ether, "pool pairing drifted from 6,600,000");
+        require(required + poolPairing <= SEED_BUDGET, "price too high: sale + pool exceed the seed budget");
+        require(SEED_BUDGET - required - poolPairing == 3_000_000 ether, "reserve drifted from 3,000,000");
+
+        // The backer premium: the curve must open ABOVE what backers paid, never below, or they are
+        // underwater the moment it opens.
+        require(WIT_PER_ETH > POOL_RATE_PER_ETH, "backers would open underwater");
+        require((WIT_PER_ETH * 100) / POOL_RATE_PER_ETH == 125, "backer premium drifted from 1.25x");
 
         // Distribution pins: 4 capped wallets to the milestone, a 14th to close the cap.
         require(SOFT_CAP / PER_WALLET_CAP == 4, "milestone no longer needs 4 capped wallets");
         require(HARD_CAP / PER_WALLET_CAP == 13, "cap no longer closes on the 14th capped wallet");
-        require((PER_WALLET_CAP * WIT_PER_ETH) / 1 ether == 500_000 ether, "capped backer no longer gets 500,000");
+        require((PER_WALLET_CAP * WIT_PER_ETH) / 1 ether == 625_000 ether, "capped backer no longer gets 625,000");
 
         address broadcaster = msg.sender;
         require(broadcaster == ARTIST, "broadcasting wallet is not ARTIST");
@@ -108,6 +126,8 @@ contract DeployWitnessSale is Script {
         console2.log("fail deadline    ", sale.FAIL_DEADLINE());
         console2.log("1 ETH buys       ", WIT_PER_ETH);
         console2.log("0.25 ETH buys    ", (PER_WALLET_CAP * WIT_PER_ETH) / 1 ether);
+        console2.log("SEED THE POOL AT ", POOL_RATE_PER_ETH);
+        console2.log("  ...WIT per raised ETH. At a full cap that is:", poolPairing);
         if (IWitMin(WIT).balanceOf(address(sale)) < required) {
             console2.log("WARNING: sale is UNFUNDED -- every buy() reverts until it holds the WIT above.");
         }
