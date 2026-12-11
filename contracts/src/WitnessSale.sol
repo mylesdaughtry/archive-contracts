@@ -158,6 +158,9 @@ contract WitnessSale {
     /// @notice The longest the reserve may be locked for. Mirrors WitnessReserve.MAX_EXTENSION.
     uint256 public constant MAX_RESERVE_LOCK = 3650 days;
 
+    /// @notice When RESERVE opens. The pairing is held for the artist until then: see sweepUnsold.
+    uint256 public immutable RESERVE_UNLOCK_AT;
+
     /// @notice Fixed price: WIT (18-dec) handed out per 1 ETH contributed. Never changes.
     uint256 public immutable WIT_PER_ETH;
     /// @notice The launch milestone. Reaching it makes the sale viable and starts the clock.
@@ -310,6 +313,7 @@ contract WitnessSale {
         // permissionless sweep would then pay the surplus out unlocked or strand it for good. Creating it
         // makes the binding provable from this contract's own creation. IMD f5f3b90a finding 2.
         RESERVE = address(new WitnessReserve(wit, artist, reserveLock));
+        RESERVE_UNLOCK_AT = block.timestamp + reserveLock;
         CLAIM_GRACE = claimGrace;
         POOL_RATE_PER_ETH = poolRatePerEth;
     }
@@ -584,13 +588,16 @@ contract WitnessSale {
         // Only what is STILL owed, i.e. the claims not yet taken. Using the lifetime `raised` here would
         // double-count every claim already paid out and strand that much WIT permanently.
         uint256 owed = (raised * WIT_PER_ETH) / 1 ether - witClaimed;
-        // Until withdraw() runs, the pairing WIT is still owed to the artist for seeding: sweeping it
-        // first would make the pool unseedable. But that reservation cannot be permanent. withdraw() is
-        // artist-only, once-only and has no deadline, so an artist who simply never calls it would leave
-        // the pairing unreachable by anyone, for ever. After CLAIM_GRACE from the close -- the same
-        // window after which backers can claim without the artist -- the reservation lapses and the
-        // pairing goes to the lock with everything else.
-        if (!withdrawn && block.timestamp < closedAt() + CLAIM_GRACE) owed += poolPairing();
+        // Until withdraw() runs, the pairing WIT is owed to the artist for seeding: sweeping it first
+        // would make the pool unseedable. The reservation cannot be permanent either, or an artist who
+        // never calls withdraw() leaves it unreachable by anyone for ever.
+        //
+        // The boundary is RESERVE's own unlock, not CLAIM_GRACE. Lapsing at the grace was a race: it
+        // ended the same second claimsLive() turned true, so a stranger's sweep landing first took the
+        // pairing and a late withdraw() paid 0 WIT into a pool that then could not be seeded. Since
+        // RESERVE pays the artist anyway, lapsing early never decided WHO got the pairing, only whether
+        // the artist got it in time to seed. IMD round 5 medium.
+        if (!withdrawn && block.timestamp < RESERVE_UNLOCK_AT) owed += poolPairing();
         uint256 held = WIT.balanceOf(address(this));
         if (held <= owed) revert NothingToClaim();
         uint256 surplus = held - owed; // every unclaimed buyer stays fully covered

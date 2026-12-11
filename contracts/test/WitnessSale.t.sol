@@ -316,9 +316,12 @@ contract WitnessSaleTest is Test {
 
         vm.prank(artist);
         sale.sweepUnsold();
-        // _succeed() reaches claims by the GRACE path, so the artist's window to withdraw has already
-        // closed and the pairing reservation has lapsed. Only what buyers are owed stays behind.
-        assertEq(wit.balanceOf(address(sale)), owed, "exactly what buyers are owed stays behind");
+        // The pairing is held for the artist until RESERVE opens, so it stays behind too.
+        assertEq(
+            wit.balanceOf(address(sale)),
+            owed + sale.poolPairing(),
+            "what buyers are owed stays behind, and the pairing until the reserve unlocks"
+        );
 
         // both buyers can still claim in full after the sweep
         vm.prank(alice);

@@ -108,6 +108,11 @@ contract WitnessSaleInvariantTest is Test {
         vm.warp(s.closedAt() + GRACE);
         for (uint256 i; i < 4; i++) { vm.prank(address(uint160(0xD00D + i))); s.claim(); }
         s.sweepUnsold();
+        // Within the window the pairing is still held FOR the artist, so a sweep cannot take it.
+        assertEq(wit.balanceOf(address(s)), s.poolPairing(), "held while the reserve is still locked");
+        // Past the reserve's own unlock the reservation lapses, so it cannot strand for ever.
+        vm.warp(s.RESERVE_UNLOCK_AT());
+        s.sweepUnsold();
 
         assertEq(wit.balanceOf(address(s)), 0, "the pairing must not be stranded by an absent artist");
         assertFalse(s.withdrawn(), "and withdraw() genuinely never ran");
@@ -148,7 +153,7 @@ contract WitnessSaleInvariantTest is Test {
         for (uint256 i; i < n; i++) owed += s.witOwed(who[i]);
         // Mirror the contract exactly: the pairing is reserved only while the artist's window is open.
         // After CLAIM_GRACE from the close the reservation lapses, or an absent artist would strand it.
-        if (!s.withdrawn() && block.timestamp < s.closedAt() + s.CLAIM_GRACE()) owed += s.poolPairing();
+        if (!s.withdrawn() && block.timestamp < s.RESERVE_UNLOCK_AT()) owed += s.poolPairing();
         assertGe(wit.balanceOf(address(s)), owed, "sale cannot cover what it owes");
     }
 }
