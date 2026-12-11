@@ -326,7 +326,7 @@ contract WitnessSaleTest is Test {
         assertEq(wit.balanceOf(address(sale)), 0);
     }
 
-    function test_sweepUnsold_is_artist_only_and_needs_success() public {
+    function test_sweepUnsold_is_permissionless_but_needs_success() public {
         vm.prank(alice);
         sale.buy{value: 1 ether}();
         vm.prank(artist);
@@ -764,7 +764,12 @@ contract WitnessSaleTest is Test {
         assertEq(sale.raised(), 1 ether + 1, "raised is deliberately unaligned");
         assertEq(sale.poolPairing() % sale.POOL_UNIT(), 0, "pairing must be wrappable");
         assertEq(sale.pairingEth() % sale.POOL_UNIT(), 0, "the ETH half must be wrappable too");
-        assertEq(sale.poolPairing(), 2_000_000 ether, "rounds down, never up");
+        assertEq(sale.poolPairing(), 2_000_000 ether, "exactly the pool rate against the aligned ETH half");
+        assertEq(
+            (sale.poolPairing() * 1 ether) / sale.pairingEth(),
+            sale.POOL_RATE_PER_ETH(),
+            "the two halves must price at exactly POOL_RATE_PER_ETH"
+        );
     }
 
     /// The pool WIT a sub-cap close leaves the artist holding, which the deploy cannot know in advance.
@@ -809,6 +814,68 @@ contract WitnessSaleTest is Test {
     function test_constructor_refuses_a_rate_that_would_strand_dust() public {
         vm.expectRevert(WitnessSale.BadConfig.selector);
         new WitnessSale(address(wit), artist, WIT_PER_ETH + 1, SOFT, HARD, CLOCK, FAIL_AFTER, 0, RESERVE_LOCK, GRACE, POOL_RATE);
+    }
+
+    /// THE CONSERVATION INVARIANT, fuzzed.
+    ///
+    /// The suite proved this with fixed scenarios and round amounts only, so a regression in the
+    /// accounting would not have failed anything (IMD round 4 finding 13). This runs the sale with the
+    /// reserve line in it from the start, random unaligned buys, and claims and sweeps interleaved:
+    ///   - at every step the sale must still hold enough for every buyer who has not claimed;
+    ///   - after the last claim and a final sweep it must hold exactly 0.
+    function testFuzz_the_sale_always_covers_every_unclaimed_buyer(uint96[8] memory amounts, uint8 order)
+        public
+    {
+        WitnessSale s = _deploy(WALLET_CAP);
+        // The deploy funds the sale with what it owes PLUS the reserve line; the sweep is what locks it.
+        uint256 need = s.witRequired() + 2_790_000 ether;
+        vm.prank(artist);
+        wit.transfer(address(s), need);
+
+        address[8] memory who;
+        uint256 live;
+        for (uint256 i; i < 8; i++) {
+            uint256 amt = bound(uint256(amounts[i]), 1, uint256(WALLET_CAP));
+            address b = address(uint160(0xF00D + i));
+            who[i] = b;
+            vm.deal(b, amt);
+            // Read BEFORE the prank: a contract read between vm.prank and the call consumes the prank,
+            // so buy() would come from the test contract and its refund would revert TransferFailed.
+            if (s.raised() >= HARD) break;
+            vm.prank(b);
+            s.buy{value: amt}();
+            live++;
+            _assertCovers(s, who, live);
+        }
+        if (s.raised() < SOFT) return; // never reached the milestone: refunds, not claims
+
+        vm.warp(s.clockEnds() + 1);
+        assertTrue(s.succeeded());
+        vm.prank(artist);
+        s.withdraw();
+        vm.prank(artist);
+        s.openClaims();
+
+        for (uint256 i; i < live; i++) {
+            // interleave a permissionless sweep at a fuzz-chosen point
+            if (((order >> (i & 7)) & 1) == 1) {
+                try s.sweepUnsold() {} catch {}
+                _assertCovers(s, who, live);
+            }
+            vm.prank(who[i]);
+            s.claim();
+            _assertCovers(s, who, live);
+        }
+
+        try s.sweepUnsold() {} catch {}
+        assertEq(wit.balanceOf(address(s)), 0, "nothing may be stranded once everyone has claimed");
+    }
+
+    /// The sale's WIT must always cover everything it still owes.
+    function _assertCovers(WitnessSale s, address[8] memory who, uint256 n) internal view {
+        uint256 owed;
+        for (uint256 i; i < n; i++) owed += s.witOwed(who[i]);
+        assertGe(wit.balanceOf(address(s)), owed, "sale cannot cover its unclaimed buyers");
     }
 
     /// A pool rate at or above the sale rate would open the curve at or below backer entry.

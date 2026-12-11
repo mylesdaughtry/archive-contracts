@@ -33,7 +33,9 @@ interface IWitMin {
 ///         WHAT THE NUMBERS IMPLY (asserted below so a changed constant cannot ship quietly):
 ///           - 4 capped wallets reach the milestone; a 14th closes the cap (3.3 / 0.25 = 13.2).
 ///           - A full raise sells 8,250,000 WIT and pairs 6,600,000 into the pool, leaving
-///             17,850,000 - 14,850,000 = 3,000,000 as the reserve. Raising the backer rate therefore
+///             17,850,000 - 14,850,000 = 3,000,000, which splits into the 2,790,000 RESERVE LINE that
+///             reaches the timelock and the 210,000 EARMARK that deliberately does not. Earlier versions
+///             of this line called the whole 3,000,000 "the reserve". Raising the backer rate therefore
 ///             SHRINKS the reserve rather than the public float. If sale + pool ever exceeded the
 ///             17,850,000 seed budget the launch would be unfundable -- checked below.
 ///           - A capped 0.25 ETH backer receives 625,000 WIT, 2.98% of the 21,000,000 supply.
@@ -47,21 +49,25 @@ interface IWitMin {
 ///         vm.startBroadcast() uses the forge signer, and that wallet MUST equal ARTIST.
 ///
 ///         AFTER a successful close (artist, off this script -- needs a confidential-AMM client):
-///           1. withdraw() -> the raised ETH.
-///           1b. Call sale.openClaims() ONLY after the pool is seeded. Until then backers cannot claim,
-///              which stops one of them first-funding a WIT/cETH pool at a ratio of their choosing before
-///              you do. If you never call it, claims open on their own CLAIM_GRACE after the close.
-///           2. Pair that ETH with raised * 2,000,000 WIT and add it as pool liquidity. NOT the sold amount:
-///              seeding at the lower POOL_RATE_PER_ETH is exactly what puts the open price 1.25x above what
-///              backers paid. Seed too MUCH WIT and the curve opens below their entry, leaving every backer
-///              underwater; seed too little and the public buys a thinner float at a higher price. This
-///              number is the one hand-entered value in the whole launch, so check it twice.
-///           3. Backers call claim() for their WIT. sweepUnsold() sends the surplus above what is owed to
-///              the RESERVE timelock, not to you; anyone may call it.
-///           4. Send sale.unpairedPoolBudget() to the RESERVE. On a sub-cap close you pair less than the
-///              6,600,000 the budget allowed, and the difference is pool WIT you are holding unlocked. The
-///              deploy locks the reserve line, but it cannot know the raise, so this step is yours. Until it
-///              runs, that amount is an unlocked artist balance: 4,600,000 at a 1 ETH close, 0 at a full one.
+///           1. withdraw() -> the raised ETH. It pays the contract's whole balance, which can exceed
+///              `raised` if anyone forced ETH in. Do NOT pair "that ETH": pair the amounts below.
+///           2. Pair sale.poolPairing() WIT against sale.pairingEth() ETH and add it as pool liquidity.
+///              Read BOTH from the contract; do not recompute them. They are rounded down to the pool's
+///              1e10 unit scale, and a raise that is not a whole multiple of it makes the hand-computed
+///              figures (raised x 2,000,000, and the withdrawn balance) amounts the pool REJECTS with
+///              AmountNotAligned. poolPairing() is deliberately below the sale rate: that gap is what puts
+///              the open price 1.25x above what backers paid. Seed at or above raised x 2,500,000 and the
+///              curve opens at or below backer entry; anything between that and poolPairing() only shrinks
+///              the premium. This is the one hand-entered value in the launch, so check it twice.
+///           3. Call sale.openClaims() ONLY once the pool is seeded. It requires withdraw() first, so the
+///              contract can rule out the provably-unseeded case, but it cannot verify seeding: the flag is
+///              your assertion. If you never call it, claims open on their own CLAIM_GRACE after the close.
+///           4. Backers call claim() for their WIT. sweepUnsold() sends everything above what buyers are
+///              owed to the RESERVE timelock, not to you; anyone may call it. At a full raise that is the
+///              2,790,000 reserve line; at a 1 ETH close it is 8,540,000.
+///           5. Send sale.unpairedPoolBudget() to sale.RESERVE(). On a sub-cap close you pair less than the
+///              6,600,000 the budget allowed, and the difference is pool WIT you are holding unlocked.
+///              Nothing on chain does this for you: 4,600,000 at a 1 ETH close, 0 at a full one.
 contract DeployWitnessSale is Script {
     // ───────────────── pinned deployment constants ─────────────────
 
@@ -126,7 +132,7 @@ contract DeployWitnessSale is Script {
         require(required + poolPairing <= SEED_BUDGET, "price too high: sale + pool exceed the seed budget");
         // 210,000 of this reserve (1% of supply) is earmarked for the author of Tacit and is unsent: see
         // the WitnessSale header. The spendable remainder is 2,790,000.
-        require(SEED_BUDGET - required - poolPairing == 3_000_000 ether, "reserve drifted from 3,000,000");
+        require(SEED_BUDGET - required - poolPairing == 3_000_000 ether, "reserve drifted from 3,000,000 (2,790,000 line + 210,000 earmark)");
         require(RESERVE_LINE + EARMARK == 3_000_000 ether, "reserve line + earmark drifted from 3,000,000");
         require(RESERVE_LINE == 2_790_000 ether, "reserve line is not 2,790,000");
         require(EARMARK == 210_000 ether, "earmark is not 210,000");
@@ -148,6 +154,13 @@ contract DeployWitnessSale is Script {
         // a deploy succeed that leaves nothing to pair into the pool, so the curve could never open at the
         // price the sale promised and every backer would be stranded. IMD 4096947 finding 3.
         uint256 held = IWitMin(WIT).balanceOf(broadcaster);
+        // Checked on EVERY chain, not just mainnet. The chain gate meant a testnet rehearsal could deploy a
+        // funded, buyable sale with nothing behind it and still report success, reproducing the exact state
+        // round 3 called a medium while appearing to pass. IMD round 4.
+        require(
+            held >= required + RESERVE_LINE,
+            "artist holds less WIT than the sale + reserve line need: run authorizeSeed first"
+        );
         if (block.chainid == 1) {
             require(
                 held >= required + poolPairing + RESERVE_LINE,
@@ -172,21 +185,27 @@ contract DeployWitnessSale is Script {
         require(sale.POOL_RATE_PER_ETH() == POOL_RATE_PER_ETH, "pool rate not published on the sale");
         require(sale.targetOpenPriceBps() == 12500, "the published open price is not 1.25x entry");
 
-        // Fund it in the same run so the sale is never live-but-unbuyable.
-        if (held >= required) {
-            require(IWitMin(WIT).transfer(address(sale), required), "WIT transfer to the sale failed");
-            // Assert the end state rather than trusting the transfer: funded() is what buy() actually gates on.
-            require(sale.funded(), "sale did not end up funded; buy() would revert for everyone");
-        }
-
-        // Put the reserve line IN the lock, here, in the same broadcast. sweepUnsold can only ever move WIT
-        // the SALE holds, and the sale is funded with exactly what it owes backers, so at a full raise it has
-        // no surplus and the lock would stay empty for ever. Locking it at deploy makes the header's claim
-        // true at every raise instead of only at a weak one. IMD f5f3b90a finding 1.
-        if (held >= required + RESERVE_LINE) {
-            require(IWitMin(WIT).transfer(address(reserve), RESERVE_LINE), "reserve line transfer failed");
-            require(reserve.locked() >= RESERVE_LINE, "reserve line did not land in the timelock");
-        }
+        // ONE transfer, of required + RESERVE_LINE, into the SALE. Not two, and not into the lock.
+        //
+        // Round 3 asked why the lock was never funded; the answer then was to transfer the reserve line
+        // straight into it at deploy. That created a worse problem (IMD round 4 medium): the line entered
+        // the lock before anyone knew whether the raise would succeed, and recover() only ever returns what
+        // the SALE holds. A failed raise therefore stranded 2,790,000 for 180 days in a lock bound to a
+        // dead sale, leaving the artist 15,060,000 and failing this script's own preflight on a relaunch.
+        //
+        // Funding the sale instead lets the existing machinery do it. sweepUnsold already moves everything
+        // above what buyers are owed to RESERVE, so the line is locked at ANY successful close, including a
+        // full raise where the old code swept nothing. recover() returns it after a failure. And because it
+        // is one transfer rather than two independent ones, the off-chain-1 gap closes too: there is no
+        // balance that funds the sale while leaving the lock empty, on any chain.
+        uint256 toSale = required + RESERVE_LINE;
+        require(IWitMin(WIT).transfer(address(sale), toSale), "WIT transfer to the sale failed");
+        // Assert the end state rather than trusting the transfer: funded() is what buy() actually gates on.
+        require(sale.funded(), "sale did not end up funded; buy() would revert for everyone");
+        require(
+            IWitMin(WIT).balanceOf(address(sale)) >= toSale,
+            "sale does not hold the reserve line; sweepUnsold would have nothing to lock"
+        );
 
         vm.stopBroadcast();
 

@@ -61,8 +61,10 @@ contract WitnessSaleRehearsal is Test {
     /// The headline claim: after the deploy, the reserve line is IN the lock, not in a wallet.
     function test_fork_deploy_funds_the_timelock() public view {
         if (!_live()) return;
-        assertEq(IWit(WIT).balanceOf(address(sale)), REQUIRED, "sale funded with exactly what it owes");
-        assertEq(reserve.locked(), RESERVE_LINE, "reserve line is in the timelock");
+        // The sale now holds the reserve line too, and sweepUnsold is what locks it. Funding the lock
+        // directly stranded that line for 180 days on a failed raise. IMD round 4 medium.
+        assertEq(IWit(WIT).balanceOf(address(sale)), REQUIRED + RESERVE_LINE, "sale holds owed + the line");
+        assertEq(reserve.locked(), 0, "the lock is filled by the sweep, not at deploy");
         assertEq(address(reserve.WIT()), WIT, "lock is over the real WIT");
         assertEq(reserve.BENEFICIARY(), ARTIST, "lock pays the artist");
         assertEq(reserve.unlockAt(), block.timestamp + 180 days, "180 day lock");
@@ -122,13 +124,10 @@ contract WitnessSaleRehearsal is Test {
         }
         assertEq(IWit(WIT).balanceOf(address(uint160(0xB0B0))), 625_000 ether, "a capped backer's WIT");
 
-        // Nothing stranded: a full raise sells everything the sale held.
-        assertEq(IWit(WIT).balanceOf(address(sale)), 0, "no WIT left in the sale");
-        vm.expectRevert(WitnessSale.NothingToClaim.selector);
+        // At a full raise the surplus over what buyers were owed is exactly the reserve line.
         sale.sweepUnsold();
-
-        // And the lock is untouched by any of it.
-        assertEq(reserve.locked(), RESERVE_LINE, "the timelock is not drained by the launch");
+        assertEq(reserve.locked(), RESERVE_LINE, "a full raise locks the reserve line");
+        assertEq(IWit(WIT).balanceOf(address(sale)), 0, "nothing stranded");
     }
 
     /// A weak raise: the branch where sweepUnsold actually moves WIT, on top of the deploy's deposit.
@@ -157,9 +156,8 @@ contract WitnessSaleRehearsal is Test {
             sale.claim();
         }
 
-        uint256 lockedBefore = reserve.locked();
         sale.sweepUnsold(); // permissionless: anyone may call it
-        assertEq(reserve.locked() - lockedBefore, 5_750_000 ether, "the unsold WIT joins the lock");
+        assertEq(reserve.locked(), 8_540_000 ether, "line + unsold, the figure both headers publish");
         assertEq(IWit(WIT).balanceOf(address(sale)), 0, "nothing stranded");
     }
 
@@ -188,5 +186,6 @@ contract WitnessSaleRehearsal is Test {
         vm.prank(ARTIST);
         sale.recover();
         assertEq(IWit(WIT).balanceOf(address(sale)), 0, "the sale's WIT goes back to the artist");
+        assertEq(reserve.locked(), 0, "and nothing is stranded in the lock of a dead sale");
     }
 }

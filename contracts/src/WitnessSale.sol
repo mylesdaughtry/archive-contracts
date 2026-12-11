@@ -60,7 +60,7 @@ interface IERC20Min {
 ///           | 6,600,000 | 31.4% | paired into the pool at 2,000,000 per raised ETH (the public float)    |
 ///           | 3,150,000 | 15.0% | backing-weighted airdrop to Archive holders, dripped at FDV milestones |
 ///           |   210,000 |  1.0% | EARMARKED for Tacit's founder, who built the rail WITNESS runs on     |
-///           | 2,790,000 | 13.3% | reserve: locked 180 days, releasable only to the artist                |
+///           | 2,790,000 | 13.3% | reserve: locked until RESERVE.unlockAt(), releasable only to the artist|
 ///           |         0 |  0.0% | artist / team allocation claimable at launch                          |
 ///
 ///         THE 1% EARMARK. 210,000 WIT is set aside for Tacit's founder, who built the ConfidentialPool
@@ -81,10 +81,16 @@ interface IERC20Min {
 ///             after 180 days release() sends any amount to that wallet with no constraint on its use.
 ///             "For future paired liquidity" is an intention this code does not enforce. The lock is real
 ///             and one-way; what it buys is 180 days, not a different owner. It is largest when the raise
-///             is weakest: 5,750,000 at a 1 ETH close, against 2,790,000 at a full one.
-///           - The reserve line is transferred INTO that lock by the deploy script, not by sweepUnsold.
-///             sweepUnsold only moves the SALE's unsold WIT, which is 0 at a full raise, so for a while
-///             this header claimed a timelock that nothing funded (IMD f5f3b90a finding 1).
+///             is weakest. What the lock actually holds after the sweep is
+///             2,790,000 + 2,500,000 x (3.3 - raised): 2,790,000 at a full close, 8,540,000 at a 1 ETH
+///             close, and 13,140,000 at 1 ETH once the unpaired pool budget is sent as well. An earlier
+///             version of this line said 5,750,000 at a 1 ETH close, which counted only the swept part and
+///             ignored the reserve line already sitting there, understating it by 2,790,000 (IMD round 4).
+///           - sweepUnsold is what locks it, at every raise. The deploy funds the SALE with
+///             witRequired() + 2,790,000, so the surplus above what buyers are owed is exactly the reserve
+///             line at a full raise and more at a weak one. An earlier version transferred the line
+///             straight into the lock at deploy, which stranded it for 180 days whenever the raise FAILED,
+///             because recover() only returns what the sale holds (IMD round 4 medium).
 ///           - The 210,000 earmark and the pool pairing pass through the artist's wallet to do their job
 ///             and are NOT locked while they sit there. On a sub-cap close the pool WIT the raise did not
 ///             call for also stays in the wallet until the artist sends it on: see unpairedPoolBudget().
@@ -112,7 +118,7 @@ interface IERC20Min {
 ///                  this paragraph used to claim (IMD f5f3b90a finding 3): sweepUnsold CANNOT run on a
 ///                  failure, it reverts NotSucceeded, and the WIT returns through recover(), to the
 ///                  artist's wallet and UNLOCKED. And the comparison that matters is not a failure but a
-///                  sub-cap success: there the unsold WIT goes to RESERVE and is locked for 180 days, so
+///                  sub-cap success: there the unsold WIT goes to RESERVE and is locked until unlockAt(), so
 ///                  filling the remaining room from fresh wallets converts timelocked WIT into unlocked
 ///                  backer WIT, at the cost of ETH that comes straight back through withdraw(). It is not
 ///                  "no extra WIT"; it is the same WIT, moved out of the lock.
@@ -126,7 +132,7 @@ interface IERC20Min {
 ///         raise needs no claw-back: the WIT never left the contract, buyers take their ETH back, and the
 ///         artist recovers the unsold WIT in one call.
 ///
-///         Claiming is NOT instant at the close. claim() reverts ClaimsNotOpen until claimsLive(), which is
+///         Claiming is not AUTOMATIC at the close. claim() reverts ClaimsNotOpen until claimsLive(), which is
 ///         either the artist calling openClaims() or CLAIM_GRACE (72 hours as deployed) elapsing since the
 ///         close, whichever comes first. The wait exists so a backer cannot claim and then found the
 ///         WIT/cETH pool at a ratio of their choosing before the artist seeds it. claimsOpenIn() reports
@@ -138,15 +144,19 @@ contract WitnessSale {
     IERC20Min public immutable WIT;
     /// @notice Receives the raised ETH after a successful close; recovers unsold WIT after a failure.
     address public immutable ARTIST;
-    /// @notice Fixed price: WIT (18-dec) handed out per 1 ETH contributed. Never changes.
-    /// @dev The ConfidentialPool's unit scale for both WIT and ETH. _amountToValue reverts AmountNotAligned
-    ///      on any amount that is not a whole multiple, and buy() accepts any wei, so a single odd-valued
-    ///      buy can leave `raised` unaligned. The seeding views round down to this. IMD f5f3b90a finding 5.
+    /// @notice The pool's unit scale. Amounts handed to the ConfidentialPool must be whole multiples of it.
+    /// @dev _amountToValue reverts AmountNotAligned otherwise, and buy() accepts any wei, so a single
+    ///      odd-valued buy can leave `raised` unaligned. The seeding views round down to this.
+    ///      IMD f5f3b90a finding 5.
     uint256 public constant POOL_UNIT = 1e10;
 
-    /// @dev The longest a backer can be made to wait for claims. See the constructor.
+    /// @notice The longest a backer can be made to wait for claims. See the constructor.
     uint256 public constant MAX_CLAIM_GRACE = 14 days;
 
+    /// @notice The longest the reserve may be locked for. Mirrors WitnessReserve.MAX_EXTENSION.
+    uint256 public constant MAX_RESERVE_LOCK = 3650 days;
+
+    /// @notice Fixed price: WIT (18-dec) handed out per 1 ETH contributed. Never changes.
     uint256 public immutable WIT_PER_ETH;
     /// @notice The launch milestone. Reaching it makes the sale viable and starts the clock.
     uint256 public immutable SOFT_CAP;
@@ -164,9 +174,9 @@ contract WitnessSale {
     ///         lived nowhere checkable. A comment in a script cannot be read by a backer, an explorer or a
     ///         verifier; an immutable can. Pair exactly poolPairing() and the curve opens where promised.
     uint256 public immutable POOL_RATE_PER_ETH;
-    /// @notice Where sweepUnsold sends the surplus: a WitnessReserve timelock, NOT the artist's wallet.
-    ///         Without this the "the artist's only WIT is timelocked" claim in the header is simply false,
-    ///         because a sub-cap close returns the unsold WIT unlocked and spendable at once.
+    /// @notice The timelock THIS contract created in its constructor, and the only place sweepUnsold can
+    ///         send WIT. It holds the reserve line plus whatever the raise did not sell. It does not hold
+    ///         the 210,000 earmark or, on a sub-cap close, the unpaired pool budget: see the header.
     address public immutable RESERVE;
     /// @notice How long after the sale closes claims open on their own, if the artist has not opened them.
     ///         Claims must NOT open the instant the sale closes: the artist still has to withdraw, wrap and
@@ -181,7 +191,9 @@ contract WitnessSale {
     /// @notice When the hard cap filled, or 0 if it never did. Needed because a cap close has no other
     ///         timestamp: the clock may still be running, so clockEnds is not when the sale actually ended.
     uint256 public cappedAt;
-    /// @notice The artist has seeded the pool and opened claims early. One-way, and bounded by CLAIM_GRACE.
+    /// @notice The artist has called openClaims(), asserting the pool is seeded. The contract requires
+    ///         withdraw() first, so it can rule out the provably-unseeded case, but it CANNOT verify
+    ///         seeding: treat this as the artist's claim, not proof. One-way, bounded by CLAIM_GRACE.
     bool public claimsOpened;
 
     /// @notice Total ETH contributed (never exceeds HARD_CAP).
@@ -266,6 +278,12 @@ contract WitnessSale {
         // overflows and every claim panics until the artist opens them, so the artist alone decides who is
         // paid. IMD f5f3b90a finding 10.
         if (claimGrace == 0 || claimGrace > MAX_CLAIM_GRACE) revert BadConfig();
+        // The lock has to outlast the sale it belongs to, or sweepUnsold pays a lock that is already open
+        // and "only to the immutable RESERVE timelock" delivers no lock at all. The upper bound mirrors
+        // WitnessReserve.MAX_EXTENSION, which exists so a mistyped timestamp (180 days in milliseconds is
+        // ~493 years) cannot strand the balance past any human horizon. IMD round 4.
+        if (reserveLock <= failAfter + clock + claimGrace) revert BadConfig();
+        if (reserveLock > MAX_RESERVE_LOCK) revert BadConfig();
         // Per-claim flooring is only exact when the rate is a whole multiple of 1e18. Otherwise the sum of
         // the per-buyer floors can fall below the single floor sweepUnsold reserves, and the difference is
         // stranded for ever because a succeeded sale has no rescue path. IMD f5f3b90a finding 13.
@@ -340,8 +358,10 @@ contract WitnessSale {
     /// @notice How much WIT to pair against the raised ETH when seeding the pool, rounded DOWN to the
     ///         pool's 1e10 unit scale. Read this rather than recomputing it: a clock close lands on an
     ///         arbitrary `raised`, and getting it wrong is the one mistake no contract here can catch.
-    ///         Seeding MORE opens the curve below what backers paid and puts every one of them underwater;
-    ///         seeding less overshoots the intended price.
+    ///         Seeding MORE only shrinks the 1.25x premium, until raised x WIT_PER_ETH, which is where the
+    ///         curve opens AT backer entry; above that they are underwater. Seeding LESS overshoots the
+    ///         intended price. An earlier version said any overseed put backers underwater, which is false
+    ///         for everything between this figure and raised x WIT_PER_ETH (IMD round 4).
     ///
     ///         0 unless the sale has succeeded. It used to answer on a failed-and-refunded sale, where
     ///         `raised` is never lowered by refund(), so it named a pairing for a pool that must never be
@@ -350,7 +370,10 @@ contract WitnessSale {
     ///         IMD f5f3b90a finding 5.
     function poolPairing() public view returns (uint256) {
         if (!succeeded()) return 0;
-        uint256 raw = (raised * POOL_RATE_PER_ETH) / 1 ether;
+        // Price the ALIGNED eth half, not `raised`. Dividing the unaligned raise and flooring separately
+        // left the two halves slightly off POOL_RATE_PER_ETH (2,000,000.00000002 WIT per ETH on a raise
+        // of 1 ETH + 12,345 wei), which seeds marginally more WIT than intended. IMD round 4.
+        uint256 raw = (pairingEth() * POOL_RATE_PER_ETH) / 1 ether;
         return raw - (raw % POOL_UNIT); // the pool reverts AmountNotAligned on any non-multiple
     }
 
@@ -404,9 +427,11 @@ contract WitnessSale {
         if (claimsLive()) return 0;
         if (failed()) return type(uint256).max; // raised < SOFT_CAP past the deadline is permanent
         if (!succeeded()) {
-            // Still open. The cap could fill at any moment, but on its own the earliest is the clock
-            // running out, so report that rather than a bare grace that is only a lower bound.
-            uint256 soonest = (clockEnds != 0 ? clockEnds : block.timestamp) + CLAIM_GRACE;
+            // Still open. Both branches answer the same question, "if the cap does not fill": before the
+            // milestone that is CLOCK + CLAIM_GRACE, after it the clock's remainder plus the grace.
+            // Returning a bare CLAIM_GRACE before the milestone made the reported wait JUMP UP by a full
+            // CLOCK the moment the raise became viable, which is backwards. IMD round 4.
+            uint256 soonest = clockEnds != 0 ? clockEnds + CLAIM_GRACE : block.timestamp + CLOCK + CLAIM_GRACE;
             return soonest > block.timestamp ? soonest - block.timestamp : CLAIM_GRACE;
         }
         uint256 at = closedAt() + CLAIM_GRACE;
