@@ -83,11 +83,72 @@ contract WitnessSaleInvariantTest is Test {
         assertEq(wit.balanceOf(address(s)), 0, "nothing may be stranded once everyone has claimed");
     }
 
+    /// An artist who never withdraws must not strand the pairing. withdraw() is artist-only, once-only
+    /// and has no deadline, so reserving the pairing for it indefinitely left WIT that neither the artist
+    /// nor the lock could ever reach. The reservation lapses after CLAIM_GRACE from the close.
+    function test_a_silent_artist_cannot_strand_the_pairing() public {
+        WitnessSale s = new WitnessSale(
+            address(wit), artist, WIT_PER_ETH, SOFT, HARD, CLOCK, FAIL_AFTER, WALLET_CAP,
+            RESERVE_LOCK, GRACE, POOL_RATE
+        );
+        uint256 need = s.witRequired() + s.maxPoolPairing() + RESERVE_LINE; // read BEFORE the prank
+        vm.prank(artist);
+        wit.transfer(address(s), need);
+
+        for (uint256 i; i < 4; i++) {
+            address b = address(uint160(0xD00D + i));
+            vm.deal(b, 0.25 ether);
+            vm.prank(b);
+            s.buy{value: 0.25 ether}();
+        }
+        vm.warp(s.clockEnds() + 1);
+        assertTrue(s.succeeded());
+
+        // The artist never calls withdraw(). Backers claim by the grace path instead.
+        vm.warp(s.closedAt() + GRACE);
+        for (uint256 i; i < 4; i++) { vm.prank(address(uint160(0xD00D + i))); s.claim(); }
+        s.sweepUnsold();
+
+        assertEq(wit.balanceOf(address(s)), 0, "the pairing must not be stranded by an absent artist");
+        assertFalse(s.withdrawn(), "and withdraw() genuinely never ran");
+    }
+
+    /// The reservation must still hold while the artist's window is open, or a sweep could take the
+    /// pairing out from under them and leave the pool unseedable.
+    function test_the_pairing_is_held_for_the_artist_within_the_window() public {
+        WitnessSale s = new WitnessSale(
+            address(wit), artist, WIT_PER_ETH, SOFT, HARD, CLOCK, FAIL_AFTER, WALLET_CAP,
+            RESERVE_LOCK, GRACE, POOL_RATE
+        );
+        uint256 need = s.witRequired() + s.maxPoolPairing() + RESERVE_LINE;
+        vm.prank(artist);
+        wit.transfer(address(s), need);
+
+        for (uint256 i; i < 4; i++) {
+            address b = address(uint160(0xE00E + i));
+            vm.deal(b, 0.25 ether);
+            vm.prank(b);
+            s.buy{value: 0.25 ether}();
+        }
+        vm.warp(s.clockEnds() + 1);
+
+        uint256 pairing = s.poolPairing();
+        s.sweepUnsold(); // a stranger sweeps immediately, inside the artist's window
+        assertGe(wit.balanceOf(address(s)), pairing, "the pairing must survive an early sweep");
+
+        uint256 before = wit.balanceOf(artist);
+        vm.prank(artist);
+        s.withdraw();
+        assertEq(wit.balanceOf(artist) - before, pairing, "and still reach the artist in full");
+    }
+
     /// The sale's WIT must cover every unclaimed buyer, plus the pairing if it has not been withdrawn.
     function _covers(WitnessSale s, address[8] memory who, uint256 n) internal view {
         uint256 owed;
         for (uint256 i; i < n; i++) owed += s.witOwed(who[i]);
-        if (!s.withdrawn()) owed += s.poolPairing();
+        // Mirror the contract exactly: the pairing is reserved only while the artist's window is open.
+        // After CLAIM_GRACE from the close the reservation lapses, or an absent artist would strand it.
+        if (!s.withdrawn() && block.timestamp < s.closedAt() + s.CLAIM_GRACE()) owed += s.poolPairing();
         assertGe(wit.balanceOf(address(s)), owed, "sale cannot cover what it owes");
     }
 }

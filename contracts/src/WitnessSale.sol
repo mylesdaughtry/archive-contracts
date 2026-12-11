@@ -545,7 +545,14 @@ contract WitnessSale {
         // Hand over the WIT the pool actually needs, with the ETH it pairs against. The artist still wraps
         // and seeds by hand (a confidential LP add needs a client-side proof), but they never custody the
         // rest of the budget: whatever the raise did not call for stays here for sweepUnsold to lock.
+        // Cap the pairing at what is actually here above what buyers are still owed. If the reservation
+        // above has lapsed and a sweep has already taken it, withdraw() pays what remains rather than
+        // reverting, and a claim can never be starved to pay it.
+        uint256 stillOwed = (raised * WIT_PER_ETH) / 1 ether - witClaimed;
+        uint256 heldWit = WIT.balanceOf(address(this));
+        uint256 spare = heldWit > stillOwed ? heldWit - stillOwed : 0;
         uint256 pairing = poolPairing();
+        if (pairing > spare) pairing = spare;
         if (pairing != 0 && !WIT.transfer(ARTIST, pairing)) revert TransferFailed();
         uint256 amount = address(this).balance;
         _send(ARTIST, amount);
@@ -577,9 +584,13 @@ contract WitnessSale {
         // Only what is STILL owed, i.e. the claims not yet taken. Using the lifetime `raised` here would
         // double-count every claim already paid out and strand that much WIT permanently.
         uint256 owed = (raised * WIT_PER_ETH) / 1 ether - witClaimed;
-        // Until withdraw() runs, the pairing WIT is still owed to the artist for seeding. Sweeping it into
-        // the lock first would make the pool unseedable and strand the launch.
-        if (!withdrawn) owed += poolPairing();
+        // Until withdraw() runs, the pairing WIT is still owed to the artist for seeding: sweeping it
+        // first would make the pool unseedable. But that reservation cannot be permanent. withdraw() is
+        // artist-only, once-only and has no deadline, so an artist who simply never calls it would leave
+        // the pairing unreachable by anyone, for ever. After CLAIM_GRACE from the close -- the same
+        // window after which backers can claim without the artist -- the reservation lapses and the
+        // pairing goes to the lock with everything else.
+        if (!withdrawn && block.timestamp < closedAt() + CLAIM_GRACE) owed += poolPairing();
         uint256 held = WIT.balanceOf(address(this));
         if (held <= owed) revert NothingToClaim();
         uint256 surplus = held - owed; // every unclaimed buyer stays fully covered
