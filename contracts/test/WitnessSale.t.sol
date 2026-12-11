@@ -456,4 +456,160 @@ contract WitnessSaleTest is Test {
         vm.expectRevert(WitnessSale.NothingToClaim.selector);
         sale.sweepUnsold();
     }
+
+    // ───────────── IMD 4096947 regressions ─────────────
+
+    function _cappedBuyers(uint256 n) internal returns (address[] memory who) {
+        who = new address[](n);
+        for (uint256 i; i < n; ++i) {
+            who[i] = address(uint160(0xB4CC000 + i));
+            vm.deal(who[i], 1 ether);
+            vm.prank(who[i]);
+            sale.buy{value: WALLET_CAP}();
+        }
+    }
+
+    function _closeAndClaimAll(address[] memory who) internal {
+        vm.warp(sale.clockEnds());
+        for (uint256 i; i < who.length; ++i) {
+            vm.prank(who[i]);
+            sale.claim();
+        }
+    }
+
+    /// FINDING 1 (medium). sweepUnsold used the lifetime `raised` as "owed", but claim() had already paid
+    /// part of that out, so every claimed WIT was reserved twice and stranded with no rescue path.
+    function test_sweep_after_every_claim_returns_all_unsold_wit() public {
+        address[] memory who = _cappedBuyers(6); // 1.5 ETH -> 3,750,000 sold, 4,500,000 unsold
+        _closeAndClaimAll(who);
+
+        uint256 unsold = 4_500_000 ether;
+        assertEq(wit.balanceOf(address(sale)), unsold, "only unsold WIT remains once everyone has claimed");
+
+        uint256 before = wit.balanceOf(artist);
+        vm.prank(artist);
+        sale.sweepUnsold();
+        assertEq(wit.balanceOf(artist) - before, unsold, "the artist gets every unsold token back");
+        assertEq(wit.balanceOf(address(sale)), 0, "nothing may be stranded");
+    }
+
+    /// FINDING 1, the worse shape: once sold exceeds unsold the old code reverted and locked the lot.
+    function test_sweep_after_every_claim_when_sold_exceeds_unsold() public {
+        address[] memory who = _cappedBuyers(7); // 1.75 ETH -> 4,375,000 sold, 3,875,000 unsold
+        _closeAndClaimAll(who);
+
+        uint256 before = wit.balanceOf(artist);
+        vm.prank(artist);
+        sale.sweepUnsold();
+        assertEq(wit.balanceOf(artist) - before, 3_875_000 ether);
+        assertEq(wit.balanceOf(address(sale)), 0);
+    }
+
+    /// FINDING 1 control: the other order must still leave every claim fully covered.
+    function test_sweep_before_any_claim_still_covers_every_claim() public {
+        address[] memory who = _cappedBuyers(6);
+        vm.warp(sale.clockEnds());
+
+        vm.prank(artist);
+        sale.sweepUnsold();
+        assertEq(wit.balanceOf(address(sale)), 3_750_000 ether, "exactly what buyers are owed stays behind");
+
+        for (uint256 i; i < who.length; ++i) {
+            vm.prank(who[i]);
+            sale.claim();
+            assertEq(wit.balanceOf(who[i]), 625_000 ether);
+        }
+        assertEq(wit.balanceOf(address(sale)), 0);
+    }
+
+    /// FINDING 6. recover() no longer burns itself on a zero balance, so WIT arriving late can still leave.
+    function test_recover_still_works_for_wit_that_arrives_late() public {
+        WitnessSale s = _deploy(0); // deployed unfunded on purpose
+        vm.warp(s.FAIL_DEADLINE());
+        assertTrue(s.failed());
+
+        vm.prank(artist);
+        vm.expectRevert(WitnessSale.NothingToClaim.selector);
+        s.recover(); // nothing there yet: refuse rather than silently consume the one chance
+
+        vm.prank(artist);
+        wit.transfer(address(s), 1_000_000 ether);
+
+        uint256 before = wit.balanceOf(artist);
+        vm.prank(artist);
+        s.recover();
+        assertEq(wit.balanceOf(artist) - before, 1_000_000 ether, "late WIT is not locked forever");
+    }
+
+    /// FINDING 7. Views must report the real state, not a stale one.
+    function test_views_are_accurate_after_close_and_after_claim() public {
+        vm.prank(alice);
+        sale.buy{value: 1 ether}();
+        assertGt(sale.timeLeft(), 0);
+
+        vm.prank(bob);
+        sale.buy{value: 2.3 ether}(); // fills the hard cap exactly
+        assertEq(sale.raised(), HARD);
+        assertFalse(sale.isOpen());
+        assertEq(sale.timeLeft(), 0, "the cap closed the sale, so no time is left on the clock");
+
+        assertEq(sale.witOwed(alice), 2_500_000 ether);
+        vm.prank(alice);
+        sale.claim();
+        assertEq(sale.witOwed(alice), 0, "nothing is owed once it has been claimed");
+    }
+
+    /// FINDING 4. Pinned as KNOWN behaviour, not fixed: the artist can cross the soft cap from their own
+    /// wallets at gas-only cost, which voids outside backers' refunds. Documented in the contract header.
+    function test_known_artist_can_self_fill_past_the_milestone() public {
+        vm.prank(alice);
+        sale.buy{value: WALLET_CAP}(); // the only outside backer
+
+        for (uint256 i; i < 3; ++i) { // artist-funded wallets make up the rest of the 1 ETH milestone
+            address shill = address(uint160(0x5417100 + i));
+            vm.deal(shill, 1 ether);
+            vm.prank(shill);
+            sale.buy{value: WALLET_CAP}();
+        }
+
+        assertEq(sale.raised(), 1 ether);
+        vm.warp(sale.FAIL_DEADLINE() + 1);
+        assertFalse(sale.failed(), "crossing the milestone disables failure permanently");
+
+        vm.prank(alice);
+        vm.expectRevert(WitnessSale.NotFailed.selector);
+        sale.refund();
+    }
+
+    /// FINDING 5. Pinned as KNOWN behaviour: the cap is per address, so one actor fills the whole raise.
+    function test_known_one_actor_fills_the_cap_from_many_addresses() public {
+        Sybil s = new Sybil(sale);
+        vm.deal(address(s), 10 ether);
+        s.fill{value: 3.3 ether}(14);
+        assertEq(sale.raised(), HARD, "one caller took the entire raise through throwaway addresses");
+        assertTrue(sale.succeeded());
+    }
+}
+
+/// @dev One actor, many addresses. Proves PER_WALLET_CAP is per address rather than per person.
+contract Sybil {
+    WitnessSale immutable SALE;
+
+    constructor(WitnessSale s) {
+        SALE = s;
+    }
+
+    function fill(uint256 n) external payable {
+        for (uint256 i; i < n; ++i) new Child{value: 0.25 ether}(SALE);
+    }
+
+    receive() external payable {}
+}
+
+contract Child {
+    constructor(WitnessSale s) payable {
+        s.buy{value: msg.value}();
+    }
+
+    receive() external payable {}
 }

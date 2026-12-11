@@ -80,12 +80,27 @@ contract DeployWitnessSale is Script {
         require(HARD_CAP >= SOFT_CAP, "hard cap below the milestone");
         require(PER_WALLET_CAP != 0 && PER_WALLET_CAP <= SOFT_CAP, "wallet cap must not exceed the milestone");
 
+        // Pin every parameter to its LITERAL value. Ratio and product checks alone are satisfied by whole
+        // families of wrong configurations (halve the price and halve every cap and they all still pass),
+        // and integer division makes `SOFT_CAP / PER_WALLET_CAP == 4` true for anything up to 1.25 ETH.
+        // IMD 4096947 finding 2.
+        require(WIT_PER_ETH == 2_500_000 ether, "price is not 2,500,000 WIT per ETH");
+        require(POOL_RATE_PER_ETH == 2_000_000 ether, "pool rate is not 2,000,000 WIT per ETH");
+        require(SOFT_CAP == 1 ether, "milestone is not 1 ETH");
+        require(HARD_CAP == 3.3 ether, "hard cap is not 3.3 ETH");
+        require(CLOCK == 24 hours, "clock is not 24 hours");
+        require(FAIL_AFTER == 24 hours, "fail deadline is not 24 hours");
+        require(PER_WALLET_CAP == 0.25 ether, "wallet cap is not 0.25 ETH");
+        require(SOFT_CAP == 4 * PER_WALLET_CAP, "milestone is no longer exactly 4 capped wallets");
+
         // A fully subscribed sale owes this much WIT; the pool is paired separately at POOL_RATE_PER_ETH.
         uint256 required = (HARD_CAP * WIT_PER_ETH) / 1 ether;
         uint256 poolPairing = (HARD_CAP * POOL_RATE_PER_ETH) / 1 ether;
         require(required == 8_250_000 ether, "witRequired drifted from 8,250,000");
         require(poolPairing == 6_600_000 ether, "pool pairing drifted from 6,600,000");
         require(required + poolPairing <= SEED_BUDGET, "price too high: sale + pool exceed the seed budget");
+        // 210,000 of this reserve (1% of supply) is earmarked for the author of Tacit and is unsent: see
+        // the WitnessSale header. The spendable remainder is 2,790,000.
         require(SEED_BUDGET - required - poolPairing == 3_000_000 ether, "reserve drifted from 3,000,000");
 
         // The backer premium: the curve must open ABOVE what backers paid, never below, or they are
@@ -101,10 +116,15 @@ contract DeployWitnessSale is Script {
         address broadcaster = msg.sender;
         require(broadcaster == ARTIST, "broadcasting wallet is not ARTIST");
 
-        // On mainnet the artist must already hold the seed; a live sale with no WIT reverts every buy.
+        // On mainnet the artist must hold enough for BOTH halves. Checking only the sale's share would let
+        // a deploy succeed that leaves nothing to pair into the pool, so the curve could never open at the
+        // price the sale promised and every backer would be stranded. IMD 4096947 finding 3.
         uint256 held = IWitMin(WIT).balanceOf(broadcaster);
         if (block.chainid == 1) {
-            require(held >= required, "artist holds less WIT than the sale needs: run authorizeSeed first");
+            require(
+                held >= required + poolPairing,
+                "artist holds less WIT than sale + pool need: run authorizeSeed first"
+            );
         }
 
         vm.startBroadcast();
@@ -116,6 +136,8 @@ contract DeployWitnessSale is Script {
         // Fund it in the same run so the sale is never live-but-unbuyable.
         if (held >= required) {
             require(IWitMin(WIT).transfer(address(sale), required), "WIT transfer to the sale failed");
+            // Assert the end state rather than trusting the transfer: funded() is what buy() actually gates on.
+            require(sale.funded(), "sale did not end up funded; buy() would revert for everyone");
         }
 
         vm.stopBroadcast();

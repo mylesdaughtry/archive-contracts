@@ -36,6 +36,40 @@ interface IERC20Min {
 ///         contract DOES guarantee: a fixed price, a hard cap, a bounded window, and a full refund if the raise
 ///         never reaches the soft cap.
 ///
+///         WHERE THE 21,000,000 GOES, at a fully subscribed 3.3 ETH raise:
+///
+///           | 8,250,000 | 39.3% | backers, through this sale at 2,500,000 per ETH                        |
+///           | 6,600,000 | 31.4% | paired into the pool at 2,000,000 per raised ETH (the public float)    |
+///           | 3,150,000 | 15.0% | backing-weighted airdrop to Archive holders, dripped at FDV milestones |
+///           |   210,000 |  1.0% | EARMARKED for Tacit's founder, who built the rail WITNESS runs on     |
+///           | 2,790,000 | 13.3% | reserve, to be timelocked, for future paired liquidity                 |
+///           |         0 |  0.0% | artist / team allocation                                              |
+///
+///         THE 1% EARMARK. 210,000 WIT is set aside for Tacit's founder, who built the ConfidentialPool
+///         (0x000000000Ed1eabD231Be41d93b719056F7febFC) that WITNESS trades on, published at
+///         github.com/z0r0z/tacit. It is a gift for the rail, not a fee, not owed, and not requested. As of this deploy it is UNSENT and
+///         sits inside the reserve above: no recipient address has been confirmed by the recipient, and
+///         this project does not hardcode an address inferred from a social profile. It moves only once
+///         they confirm where, or not at all. Stated here so the commitment is public and checkable
+///         against the reserve balance rather than living in a post somewhere.
+///
+///         THERE IS NO ARTIST ALLOCATION. Not vested, not locked, not deferred. Zero. The artist's only
+///         WIT is the reserve line above, which exists to pair future liquidity and is timelocked.
+///
+///         TWO MORE TRUST ASSUMPTIONS, stated because the guarantees above are not unconditional (IMD
+///         4096947, findings 4 and 5):
+///
+///           1. THE REFUND IS NOT UNCONDITIONAL. `raised` counts ETH from any address, and `withdraw` pays
+///              the whole balance to ARTIST. So the artist can cross SOFT_CAP from their own fresh wallets
+///              at gas-only cost: their ETH returns to them through `withdraw`, while crossing the cap
+///              permanently disables `failed()` and removes every outside backer's refund. Blocking this on
+///              chain needs an allow-list, which this sale deliberately does not have. Backers are trusting
+///              the artist not to fake a raise, exactly as they trust them to seed the pool correctly.
+///           2. PER_WALLET_CAP IS PER ADDRESS, NOT PER PERSON. `buy` accepts contract callers and the cap is
+///              keyed on msg.sender, so one actor can fill the entire hard cap from throwaway addresses in a
+///              single transaction. The cap stops a lazy whale, not a determined sybil. It is a spreading
+///              mechanism, not a fairness guarantee.
+///
 ///         DELIVERY. WIT is claimed after a successful close, not handed out on each buy. That way a failed
 ///         raise needs no claw-back: the WIT never left the contract, buyers take their ETH back, and the
 ///         artist recovers the unsold WIT in one call.
@@ -56,7 +90,8 @@ contract WitnessSale {
     uint256 public immutable CLOCK;
     /// @notice If the soft cap is not reached by this timestamp the sale has failed and refunds open.
     uint256 public immutable FAIL_DEADLINE;
-    /// @notice Max a single address may contribute, so one wallet cannot take the whole raise. 0 = no cap.
+    /// @notice Max a single ADDRESS may contribute. 0 = no cap. This spreads the raise across more wallets;
+    ///         it does NOT stop one actor using many addresses (see trust assumption 2 in the header).
     uint256 public immutable PER_WALLET_CAP;
 
     // ───────────────────────── state ─────────────────────────
@@ -67,8 +102,10 @@ contract WitnessSale {
     uint256 public clockEnds;
     /// @notice The artist has taken the raise (only possible once, only after success).
     bool public withdrawn;
-    /// @notice The artist has recovered the WIT (only possible once, only after failure).
-    bool public recovered;
+    /// @notice WIT already paid out by claim(). sweepUnsold() must subtract this from what is still owed:
+    ///         claimed WIT has already LEFT the balance, so counting it as owed again would reserve it twice
+    ///         and strand it forever (there is no rescue path after a success). IMD 4096947 finding 1.
+    uint256 public witClaimed;
 
     mapping(address => uint256) public contributed;
     mapping(address => bool) public claimed;
@@ -170,12 +207,15 @@ contract WitnessSale {
 
     /// @notice Seconds left on the clock, or 0 before the milestone / after expiry.
     function timeLeft() external view returns (uint256) {
+        if (raised >= HARD_CAP) return 0; // the cap already closed the sale; the clock is moot
         if (clockEnds == 0 || block.timestamp >= clockEnds) return 0;
         return clockEnds - block.timestamp;
     }
 
-    /// @notice WIT owed to `who` if the sale succeeds.
+    /// @notice WIT still owed to `who` if the sale succeeds. Zero once they have claimed, so an integrator
+    ///         summing this across buyers gets the real outstanding liability rather than the lifetime total.
     function witOwed(address who) public view returns (uint256) {
+        if (claimed[who]) return 0;
         return (contributed[who] * WIT_PER_ETH) / 1 ether;
     }
 
@@ -226,6 +266,7 @@ contract WitnessSale {
         uint256 amount = witOwed(msg.sender);
         if (amount == 0) revert NothingToClaim();
         claimed[msg.sender] = true;
+        witClaimed += amount; // so sweepUnsold does not reserve this WIT a second time
         if (!WIT.transfer(msg.sender, amount)) revert TransferFailed();
         emit Claimed(msg.sender, amount);
     }
@@ -254,25 +295,29 @@ contract WitnessSale {
 
     /// @notice Artist: reclaim the WIT after a failed raise. Buyers' refunds are unaffected — their ETH is held
     ///         separately in `contributed` and this only moves the token.
-    function recover() external {
+    function recover() external noReentry {
         if (msg.sender != ARTIST) revert NotArtist();
         if (!failed()) revert NotFailed();
-        if (recovered) revert AlreadyDone();
-        recovered = true;
         uint256 amount = WIT.balanceOf(address(this));
+        // No once-only flag: recover always sends the whole balance to the immutable ARTIST and a failed
+        // sale owes WIT to nobody, so repeating it is harmless. A flag would instead strand any WIT that
+        // arrived after the first call, since there is no other exit from a failed sale. IMD finding 6.
+        if (amount == 0) revert NothingToClaim();
         if (!WIT.transfer(ARTIST, amount)) revert TransferFailed();
         emit Recovered(ARTIST, amount);
     }
 
     /// @notice Artist: sweep WIT left over because the sale closed below the hard cap. Only after success, and
     ///         only the surplus above what every buyer is still owed, so claims can never be starved.
-    function sweepUnsold() external {
+    function sweepUnsold() external noReentry {
         if (msg.sender != ARTIST) revert NotArtist();
         if (!succeeded()) revert NotSucceeded();
-        uint256 owed = (raised * WIT_PER_ETH) / 1 ether;
+        // Only what is STILL owed, i.e. the claims not yet taken. Using the lifetime `raised` here would
+        // double-count every claim already paid out and strand that much WIT permanently.
+        uint256 owed = (raised * WIT_PER_ETH) / 1 ether - witClaimed;
         uint256 held = WIT.balanceOf(address(this));
         if (held <= owed) revert NothingToClaim();
-        uint256 surplus = held - owed; // claims for the full `raised` stay fully covered
+        uint256 surplus = held - owed; // every unclaimed buyer stays fully covered
         if (!WIT.transfer(ARTIST, surplus)) revert TransferFailed();
         emit Recovered(ARTIST, surplus);
     }
