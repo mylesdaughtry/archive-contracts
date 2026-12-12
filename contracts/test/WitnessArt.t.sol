@@ -66,30 +66,30 @@ contract WitnessArtTest is Test {
         for (uint256 k; k < 128; k++) if ((a >> (2 * k)) & 3 != 0) n++;
     }
 
-    function test_once_a_day_and_frozen_after_ninety() public {
+    function test_once_a_day_and_frozen_after_180_days() public {
         pool.set(3.3e8, 6.6e14, 1000, keccak256("r"));
         art.witness();
         vm.expectRevert(WitnessArt.AlreadyWitnessed.selector);
         art.witness();
         uint256 t = vm.getBlockTimestamp();
-        vm.warp(t + 89 days);
+        vm.warp(t + 179 days);
         art.witness();
-        vm.warp(t + 90 days);
+        vm.warp(t + 180 days);
         vm.expectRevert(WitnessArt.Frozen.selector);
         art.witness();
         assertTrue(art.frozen());
         assertEq(art.ownerOf(1), artist);
     }
 
-    /// Ninety simulated days after launch: the pool seeded with the full raise, claims wrapping into
+    /// 180 simulated days after launch: the pool seeded with the full raise, claims wrapping into
     /// notes, a drifting price, busy and quiet days, and a few days nobody witnessed. Writes the SVG.
-    function test_render_ninety_days() public {
+    function test_render_180_days() public {
         uint256 rEth = 3.3e8;          // 3.3 ETH, in the pool's 8-decimal units
         uint256 rWit = 6_600_000e8;    // 6,600,000 WIT
         uint256 leaves = 1_100_000;
         uint256 supply = 21_000_000 ether;
         uint256 t = vm.getBlockTimestamp(); // block.timestamp is cached under via_ir across warps
-        for (uint256 d; d < 90; d++) {
+        for (uint256 d; d < 180; d++) {
             uint256 h = uint256(keccak256(abi.encode("day", d)));
             // activity: a launch burst that decays, with random busy days
             uint256 base = d < 7 ? 420 - d * 45 : 40 + (d % 17 == 0 ? 380 : 0);

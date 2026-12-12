@@ -31,11 +31,11 @@ interface IWitnessArtSupply {
 ///         paints that day's plate with the network below and stores it in one slot (128 cells x 2 bits).
 ///
 ///         THE WINDOW. Plate 1 is the first day witness() is called after the WIT/tETH market holds
-///         liquidity. The piece runs for exactly DAYS = 90 days and freezes on its own: after day 90
+///         liquidity. The piece runs for exactly DAYS = 180 days and freezes on its own: after day 180
 ///         witness() reverts and the image can never change again. A day nobody witnesses stays an empty,
 ///         dashed plate for ever. Nobody, the artist included, can start, extend, pause or reopen it.
 ///
-///         THE IMAGE. Ninety isometric plates stacked top to bottom, one per day. Each plate is a 16 x 8
+///         THE IMAGE. 180 isometric plates stacked top to bottom, one per day. Each plate is a 16 x 8
 ///         grid painted by a small fixed tanh network, seeded from WIT's asset id: each cell's position and
 ///         that day's four readings go in, ink / accent / dim / nothing comes out, with grain from the
 ///         day's root. The busier the day, the more of the plate lights and the further its light falls.
@@ -44,7 +44,7 @@ interface IWitnessArtSupply {
 ///         The network uses ArchiveRenderer's identity, tanh(a + b) = (T + S) / (1 + T S): each cell's T
 ///         and each day's S are computed once and every cell-day is a few multiplies.
 contract WitnessArt is ERC721 {
-    uint256 public constant DAYS = 90;
+    uint256 public constant DAYS = 180;
     uint256 internal constant SUPPLY_CAP = 21_000_000 ether;
     int256 internal constant WAD = 1e18;
     uint256 internal constant COLS = 16;
@@ -111,7 +111,7 @@ contract WitnessArt is ERC721 {
 
     // ───────────────────────── witnessing ─────────────────────────
 
-    /// @notice Record and paint today. Permissionless, once per UTC day, only inside the 90-day window.
+    /// @notice Record and paint today. Permissionless, once per UTC day, only inside the 180-day window.
     function witness() external {
         uint256 today = block.timestamp / 1 days;
         (,,, uint256 rA, uint256 rB,,) = POOL.pools(PAIR);
@@ -137,7 +137,7 @@ contract WitnessArt is ERC721 {
         emit Witnessed(d, msg.sender, snap, art);
     }
 
-    /// @notice True once the 90 days are over. From then on the image is final.
+    /// @notice True once the 180 days are over. From then on the image is final.
     function frozen() public view returns (bool) {
         return startDay != 0 && block.timestamp / 1 days >= startDay + DAYS;
     }
@@ -271,9 +271,9 @@ contract WitnessArt is ERC721 {
     function tokenURI(uint256 id) public view override returns (string memory) {
         if (!_exists(id)) revert TokenDoesNotExist();
         return string.concat(
-            'data:application/json;utf8,{"name":"WITNESS","description":"One piece, drawn onchain from ninety days of the confidential pool, witnessed by anyone. ',
+            'data:application/json;utf8,{"name":"WITNESS","description":"One piece, drawn onchain from 180 days of the confidential pool, witnessed by anyone. ',
             LibString.toString(witnessedDays()),
-            frozen() ? ' of 90 days witnessed. Frozen."' : ' of 90 days witnessed so far."',
+            frozen() ? ' of 180 days witnessed. Frozen."' : ' of 180 days witnessed so far."',
             ',"image":"data:image/svg+xml;base64,',
             Base64.encode(bytes(svg())),
             '"}'
@@ -332,7 +332,7 @@ contract WitnessArt is ERC721 {
     uint256 internal constant OX = 668;
     uint256 internal constant TOP = 220;
     uint256 internal constant GAP = 17;
-    uint256 internal constant BASE_Y = 1930;
+    uint256 internal constant BASE_Y = 3460; // TOP + DAYS * GAP + room for the last plate
     uint256 internal constant BUF = 400_000;
 
     /// @notice The image, as a standalone SVG document.
@@ -343,10 +343,10 @@ contract WitnessArt is ERC721 {
         assembly ("memory-safe") {
             start := add(out, 0x20)
         }
-        p = _b(start, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 2240" width="1400" height="2240"><rect width="1400" height="2240" fill="#0B0B0A"/><g font-family="\'JetBrains Mono\',monospace">');
+        p = _b(start, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 3840" width="1400" height="3840"><rect width="1400" height="3840" fill="#0B0B0A"/><g font-family="\'JetBrains Mono\',monospace">');
 
-        uint256[90] memory art;
-        uint256[90] memory info; // bit 255 seen | dl (low 40 bits) | tag << 64 | busy (z2 >= 0.2) << 128
+        uint256[180] memory art;
+        uint256[180] memory info; // bit 255 seen | dl (low 40 bits) | tag << 64 | busy (z2 >= 0.2) << 128
         uint256 prev = BASELINE;
         uint256 seen;
         for (uint256 d; d < DAYS; d++) {
@@ -404,11 +404,11 @@ contract WitnessArt is ERC721 {
 
         p = _record(p, art, seen);
 
-        p = _w(p, "<text x=\"70\" y=\"2180\" font-size=", 32); p = _w(p, "\"12", 3);
+        p = _w(p, "<text x=\"70\" y=\"3780\" font-size=", 32); p = _w(p, "\"12", 3);
         p = _w(p, "\" fill=\"#FAFAF7\" fill-opacity=\".", 32); p = _w(p, "55\"", 3);
         p = _w(p, ">WITNESS \xc2\xb7 ", 12);
         p = _u(p, seen);
-        p = _w(p, " OF 90 DAYS WITNESSED \xc2\xb7 ", 25);
+        p = _w(p, " OF 180 DAYS WITNESSED \xc2\xb7 ", 26);
         p = frozen() ? _w(p, "FROZEN", 6) : _w(p, "OPEN", 4);
         p = _w(p, "</text></g></svg>", 17);
         // Word writes may spill up to 31 bytes past p; the buffer is several times the largest image.
@@ -470,7 +470,7 @@ contract WitnessArt is ERC721 {
         // '<path d="' first; rewound below if the colour has no cells on this plate
         p = _w(p, '<path d="', 9);
         uint256 body = p;
-        // Numbers here are coordinates and lengths, all below 10,000 (the canvas is 1400 x 2240).
+        // Numbers here are coordinates and lengths, all below 10,000 (the canvas is 1400 x 3840).
         assembly ("memory-safe") {
             function num(q, v) -> e {
                 let n := add(add(1, gt(v, 9)), add(gt(v, 99), gt(v, 999)))
@@ -526,7 +526,7 @@ contract WitnessArt is ERC721 {
     }
 
     /// Light falling from a third of the bright cells, longer on busier days, stopping above the record.
-    function _streaks(uint256 p, uint256[90] memory art, uint256[90] memory info, uint256 want, bytes memory tail)
+    function _streaks(uint256 p, uint256[180] memory art, uint256[180] memory info, uint256 want, bytes memory tail)
         internal
         pure
         returns (uint256)
@@ -546,7 +546,7 @@ contract WitnessArt is ERC721 {
                 mstore8(q, c)
                 e := add(q, 1)
             }
-            for { let d := 0 } lt(d, 90) { d := add(d, 1) } {
+            for { let d := 0 } lt(d, 180) { d := add(d, 1) } {
                 let inf := mload(add(info, mul(d, 0x20)))
                 if inf {
                     let a := mload(add(art, mul(d, 0x20)))
@@ -560,9 +560,9 @@ contract WitnessArt is ERC721 {
                                 let c := div(k, 8)
                                 let r := mod(k, 8)
                                 let y := add(add(add(oy, mul(c, 7)), mul(r, 11)), 9)
-                                if lt(add(y, 40), 1930) { // stop above BASE_Y
+                                if lt(add(y, 40), 3460) { // stop above BASE_Y
                                     let l := len
-                                    if gt(add(y, len), 1890) { l := sub(1890, y) }
+                                    if gt(add(y, len), 3420) { l := sub(3420, y) }
                                     p := ch(p, 77)
                                     p := num(p, sub(sub(add(668, mul(c, 24)), mul(r, 40)), 8)) // OX + 24c - 40r - 8
                                     p := ch(p, 32)
@@ -617,15 +617,15 @@ contract WitnessArt is ERC721 {
     }
 
     /// The base: every cell's commonest lit colour, if it was lit on at least an eighth of the witnessed days.
-    function _record(uint256 p, uint256[90] memory art, uint256 seen) internal pure returns (uint256) {
-        p = _w(p, "<path d=\"M660 1930l480 144-400 1", 32); p = _w(p, "12", 2);
+    function _record(uint256 p, uint256[180] memory art, uint256 seen) internal pure returns (uint256) {
+        p = _w(p, "<path d=\"M660 3460l480 144-400 1", 32); p = _w(p, "12", 2);
         p = _w(p, "-480-144z\" fill=\"none\" stroke=\"#", 32); p = _w(p, "FAFAF", 5);
         p = _w(p, "7\" stroke-opacity=\".35\"/>", 25);
         if (seen == 0) return p;
         uint256 rec;
         unchecked {
             for (uint256 k; k < CELLS; k++) {
-                // four 8-bit counters (at most 90 each), one per colour
+                // four 8-bit counters (at most 180 each), one per colour
                 uint256 n;
                 // a witnessed plate always lights at least 2% of its cells, so art[d] != 0 marks it
                 for (uint256 d; d < DAYS; d++) {
