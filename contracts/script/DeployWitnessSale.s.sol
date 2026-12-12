@@ -81,15 +81,13 @@ contract DeployWitnessSale is Script {
     /// @dev The live WIT token (Witness.sol), deployed 2026-12-10.
     address constant WIT = 0xFBA0c16c438153bAf330fB080903e8b34F7f84F9;
     /// @dev Receives the raised ETH on success, recovers the WIT on failure. MUST be the broadcaster.
-    ///      TRUST NOTE (IMD round 6 finding 8): on mainnet this address is an EIP-7702 delegated account
-    ///      (code 0xef0100 + 0x63c0c19a282a1b52b07dd5a65b58948a07dae32b, "EIP7702StatelessDeleGator"). Every
-    ///      msg.sender == ARTIST check in the sale and the reserve is therefore satisfied by calls the
-    ///      delegate code executes for the account (batched calls, and delegations the key has signed), not
-    ///      only by transactions the key signs. Recipients are immutable, so no payout can be redirected,
-    ///      but who can TRIGGER withdraw(), recover(), openClaims(), release(), extend() and retire() is
-    ///      the key plus its outstanding delegations. withdraw() also sends ETH through the delegate's
-    ///      receive path. Clearing the delegation before launch makes the role one key again.
-    address constant ARTIST = 0xa20beb377b1c0326c62D0AF7F5a1a79F1DF54AbC;
+    ///      A dedicated launch wallet, a plain key with no EIP-7702 delegation (checked onchain 2026-12-12:
+    ///      no code, nonce 0). It replaces 0xa20beb377b1c0326c62D0AF7F5a1a79F1DF54AbC, the wallet that
+    ///      deployed WIT, which is a delegated smart account, so every artist-only check in the sale and
+    ///      the reserve would also have been satisfied by its delegate code (IMD round 6 finding 8). That
+    ///      wallet sends the seed here before the deploy, and stays WitnessCurve's immutable ARTIST.
+    ///      run() refuses if this address has been delegated since.
+    address constant ARTIST = 0x4aBc724f25d2ce4420708969a338D4db116A28DD;
 
     uint256 constant WIT_PER_ETH = 2_500_000 ether; // 1 ETH = 2,500,000 WIT for backers
     /// @dev The rate the POOL is seeded at, per raised ETH. Passed to the sale, which validates it, stores
@@ -164,6 +162,14 @@ contract DeployWitnessSale is Script {
 
         address broadcaster = msg.sender;
         require(broadcaster == ARTIST, "broadcasting wallet is not ARTIST");
+        // The artist role must be ONE key. An EIP-7702 delegation shows up as 23 bytes of code starting
+        // 0xef0100, and would let the delegate's code satisfy every msg.sender == ARTIST check in the sale
+        // and the reserve. IMD round 6 finding 8.
+        bytes memory artistCode = ARTIST.code;
+        require(
+            !(artistCode.length == 23 && artistCode[0] == 0xef && artistCode[1] == 0x01 && artistCode[2] == 0x00),
+            "ARTIST is an EIP-7702 delegated account; clear the delegation before deploying"
+        );
 
         // The artist must hold enough for the sale, the pool AND the reserve line. Checking only the sale's
         // share would let a deploy succeed that leaves nothing to pair into the pool, so the curve could

@@ -29,7 +29,9 @@ contract ArtistCaller {
 ///   MAINNET_RPC_URL=<url> [FORK_BLOCK=<n>, default the live head] forge test --match-path test/fork/WitnessSaleRehearsal.t.sol
 contract WitnessSaleRehearsal is Test {
     address constant WIT = 0xFBA0c16c438153bAf330fB080903e8b34F7f84F9;
-    address constant ARTIST = 0xa20beb377b1c0326c62D0AF7F5a1a79F1DF54AbC;
+    address constant ARTIST = 0x4aBc724f25d2ce4420708969a338D4db116A28DD;
+    /// The wallet that deployed WIT and holds the seed today. It sends the seed to ARTIST before the deploy.
+    address constant SEED_HOLDER = 0xa20beb377b1c0326c62D0AF7F5a1a79F1DF54AbC;
     uint256 constant SEED = 17_850_000 ether;
     uint256 constant RESERVE_LINE = 2_790_000 ether;
     uint256 constant REQUIRED = 8_250_000 ether;
@@ -47,8 +49,14 @@ contract WitnessSaleRehearsal is Test {
         if (forkBlock == 0) vm.createSelectFork(rpc);
         else vm.createSelectFork(rpc, forkBlock);
 
-        // The script broadcasts AS ARTIST, so ARTIST's REAL mainnet balance is both what the preflight
-        // reads and what the transfer debits. Nothing is dealt: this is the wallet the launch will use.
+        // The one hand step before the deploy: the WIT deployer sends the seed to the launch wallet. Done
+        // here as a real transfer from the real holder, so nothing is dealt. Skipped once it has happened
+        // on mainnet, when the launch wallet's REAL balance is what the preflight reads.
+        if (IWit(WIT).balanceOf(ARTIST) == 0) {
+            uint256 seedNow = IWit(WIT).balanceOf(SEED_HOLDER);
+            vm.prank(SEED_HOLDER);
+            IWit(WIT).transfer(ARTIST, seedNow);
+        }
         artistHeldBefore = IWit(WIT).balanceOf(ARTIST);
         vm.etch(ARTIST, address(new ArtistCaller()).code);
 
