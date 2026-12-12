@@ -18,7 +18,11 @@ import {MockWit} from "./WitnessSale.t.sol";
 ///     refund are all reached;
 ///   - a stranger's sweep landing BEFORE the artist's withdraw() at each of five checkpoints, across the
 ///     claim grace and the lock's unlock, with the withdraw itself placed at any one of them or never;
-///   - the artist extending the lock, which moves its live unlockAt past the immutable RESERVE_UNLOCK_AT.
+///   - the artist extending the lock, which moves its live unlockAt past the immutable RESERVE_UNLOCK_AT,
+///     placed at any checkpoint, AFTER that checkpoint's sweep and before its withdraw, so the
+///     sweep-then-extend order of IMD round 6 finding 1 is reached;
+///   - a final release() of everything the lock holds, so "left in an open lock" is checked by actually
+///     taking it out, not by reading unlocked().
 /// And it asserts END STATES taken from the spec, not from the contract: buyers get exactly what they
 /// paid for, nothing is stranded, and the artist receives the full pairing whenever they withdraw before
 /// the lock actually opens.
@@ -61,7 +65,7 @@ contract WitnessSaleInvariantTest is Test {
         uint16 fillBits,
         uint8 sweepBits,
         uint8 withdrawSlot,
-        bool extendLock
+        uint8 extendSlot
     ) public {
         (WitnessSale s, uint256 need) = _deploy();
         WitnessReserve r = WitnessReserve(s.RESERVE());
@@ -88,32 +92,36 @@ contract WitnessSaleInvariantTest is Test {
         uint256 pairing = s.poolPairing();
         uint256 closed = s.closedAt();
 
-        if (extendLock) {
-            uint256 later = r.unlockAt() + 60 days; // read BEFORE the prank
-            vm.prank(artist);
-            r.extend(later);
-        }
-        uint256 liveUnlock = r.unlockAt();
-
         // Five checkpoints: the close, claims opening on their own, the ORIGINAL unlock, the LIVE unlock
-        // (the same instant unless the lock was extended), and a month past it. At each one a stranger's
-        // sweep lands FIRST, then the artist may withdraw: the ordering the round 5 medium needed.
-        uint256[5] memory at = [closed, closed + GRACE, s.RESERVE_UNLOCK_AT(), liveUnlock, liveUnlock + 30 days];
+        // (read when reached, so an extension moves it), and a month past it. At each one a stranger's
+        // sweep lands FIRST, then the artist may extend, then the artist may withdraw: the orderings the
+        // round 5 medium and round 6 finding 1 needed.
         uint256 slot = withdrawSlot % 6; // 0-4: withdraw at that checkpoint; 5: only after all of them
-        uint256 wTime = type(uint256).max;
+        uint256 eSlot = extendSlot % 6;  // 0-4: extend at that checkpoint; 5: never
+        bool lockWasOpenAtWithdraw;
         uint256 artistBefore = wit.balanceOf(artist);
+        uint256 paidByWithdraw;
 
         for (uint256 k; k < 5; k++) {
-            if (block.timestamp < at[k]) vm.warp(at[k]);
+            uint256 t = k == 0 ? closed : k == 1 ? closed + GRACE : k == 2 ? s.RESERVE_UNLOCK_AT()
+                : k == 3 ? r.unlockAt() : r.unlockAt() + 30 days;
+            if (block.timestamp < t) vm.warp(t);
             if (((sweepBits >> k) & 1) == 1) {
                 vm.prank(stranger);
                 try s.sweepUnsold() {} catch {}
             }
+            if (eSlot == k) {
+                uint256 later = (r.unlockAt() > block.timestamp ? r.unlockAt() : block.timestamp) + 60 days;
+                vm.prank(artist);
+                try r.extend(later) {} catch {} // refused once the lock has opened
+            }
             _buyersCovered(s, who, live);
             if (slot == k) {
-                wTime = block.timestamp;
+                lockWasOpenAtWithdraw = r.unlocked();
+                uint256 b0 = wit.balanceOf(artist);
                 vm.prank(artist);
                 s.withdraw();
+                paidByWithdraw = wit.balanceOf(artist) - b0;
             }
             if (k == 1) {
                 for (uint256 i; i < live; i++) {
@@ -123,9 +131,11 @@ contract WitnessSaleInvariantTest is Test {
             }
         }
         if (slot == 5) {
-            wTime = block.timestamp;
+            lockWasOpenAtWithdraw = r.unlocked();
+            uint256 b0 = wit.balanceOf(artist);
             vm.prank(artist);
             s.withdraw();
+            paidByWithdraw = wit.balanceOf(artist) - b0;
         }
         vm.prank(stranger);
         try s.sweepUnsold() {} catch {}
@@ -137,13 +147,23 @@ contract WitnessSaleInvariantTest is Test {
         assertEq(toBuyers, sold, "every buyer received exactly what they paid for");
 
         uint256 artistGot = wit.balanceOf(artist) - artistBefore;
-        if (wTime < liveUnlock) {
-            assertEq(artistGot, pairing, "withdraw() before the lock opens pays the full pairing, whoever swept first");
+        if (!lockWasOpenAtWithdraw) {
+            assertEq(paidByWithdraw, pairing, "withdraw() before the lock opens pays the full pairing, whoever swept first");
             assertEq(r.locked(), need - sold - pairing, "and the lock holds exactly everything else");
         } else {
             assertEq(artistGot + r.locked(), need - sold, "every unsold WIT is with the artist or in the lock");
-            assertTrue(r.unlocked(), "and that lock is open, so a pairing inside it is the artist's to release");
+            assertTrue(r.unlocked(), "and that lock is STILL open, whatever the artist extended after the sweep");
         }
+
+        // Take it out, rather than trusting unlocked(). The lock must open at some point and then pay the
+        // artist everything it holds, so the artist ends with every unsold WIT.
+        if (!r.unlocked()) vm.warp(r.unlockAt());
+        uint256 rest = r.locked();
+        if (rest != 0) {
+            vm.prank(artist);
+            r.release(rest);
+        }
+        assertEq(wit.balanceOf(artist) - artistBefore, need - sold, "the artist ends with every unsold WIT");
     }
 
     /// An artist who never withdraws must not strand the pairing, and it must end up somewhere the artist

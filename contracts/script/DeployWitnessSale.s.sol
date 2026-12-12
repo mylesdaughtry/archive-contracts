@@ -55,7 +55,8 @@ interface IWitMin {
 ///           1. withdraw() -> the raised ETH AND poolPairing() WIT, together. Call it before the reserve
 ///              opens (180 days from deploy): until then the sale holds the pairing for you whatever
 ///              anyone sweeps, and after it a sweep may move the pairing into the (by then open) lock,
-///              which you would have to release() first. It pays the contract's whole ETH balance, which
+///              which you would have to release() first. An open lock cannot be closed again: extend()
+///              refuses once it has opened (IMD round 6 finding 1). It pays the contract's whole ETH balance, which
 ///              can exceed `raised` if anyone forced ETH in. Do NOT pair "that ETH": pair the amounts below.
 ///           2. Pair sale.poolPairing() WIT against sale.pairingEth() ETH and add it as pool liquidity.
 ///              Read BOTH from the contract; do not recompute them. They are rounded down to the pool's
@@ -80,6 +81,14 @@ contract DeployWitnessSale is Script {
     /// @dev The live WIT token (Witness.sol), deployed 2026-12-10.
     address constant WIT = 0xFBA0c16c438153bAf330fB080903e8b34F7f84F9;
     /// @dev Receives the raised ETH on success, recovers the WIT on failure. MUST be the broadcaster.
+    ///      TRUST NOTE (IMD round 6 finding 8): on mainnet this address is an EIP-7702 delegated account
+    ///      (code 0xef0100 + 0x63c0c19a282a1b52b07dd5a65b58948a07dae32b, "EIP7702StatelessDeleGator"). Every
+    ///      msg.sender == ARTIST check in the sale and the reserve is therefore satisfied by calls the
+    ///      delegate code executes for the account (batched calls, and delegations the key has signed), not
+    ///      only by transactions the key signs. Recipients are immutable, so no payout can be redirected,
+    ///      but who can TRIGGER withdraw(), recover(), openClaims(), release(), extend() and retire() is
+    ///      the key plus its outstanding delegations. withdraw() also sends ETH through the delegate's
+    ///      receive path. Clearing the delegation before launch makes the role one key again.
     address constant ARTIST = 0xa20beb377b1c0326c62D0AF7F5a1a79F1DF54AbC;
 
     uint256 constant WIT_PER_ETH = 2_500_000 ether; // 1 ETH = 2,500,000 WIT for backers
@@ -167,8 +176,11 @@ contract DeployWitnessSale is Script {
         require(held >= toSale, "artist holds less WIT than sale + pool + reserve need: run authorizeSeed first");
         // And an UPPER bound. Whatever the transfer does not take stays in the wallet unlocked, and the
         // header promises that is at most the earmark. A wallet holding more would deploy cleanly and keep
-        // the excess. Holding LESS than toSale + EARMARK is allowed: it means the earmark was already sent
-        // to its recipient, and the wallet ends with less unlocked WIT, not more. IMD round 5 finding 2.
+        // the excess. Holding LESS than toSale + EARMARK is allowed: the earmark may already have been
+        // sent. The script cannot tell that from the artist moving it to a second wallet, so the headers
+        // say "unsent or already sent" rather than promising it is in this wallet (IMD round 6 finding 7).
+        // The ceiling has no headroom by design: before launch the only WIT outside this wallet is the
+        // airdrop the curve holds, so nobody else has a wei to send here. IMD round 5 finding 2.
         require(held <= toSale + EARMARK, "artist holds more WIT than sale + pool + reserve + earmark; the excess would stay unlocked");
 
         // Broadcast AS the artist, explicitly. A bare startBroadcast() spends from forge's default sender,
@@ -206,8 +218,9 @@ contract DeployWitnessSale is Script {
         // is one transfer rather than two independent ones, the off-chain-1 gap closes too: there is no
         // balance that funds the sale while leaving the lock empty, on any chain.
         // required + the whole pool budget + the reserve line = 17,640,000. The sale custodies the pool
-        // budget so it is never an unlocked wallet balance; withdraw() hands over poolPairing() and the
-        // sweep locks the rest. IMD round 4.
+        // budget so only the part the raise calls for ever reaches a wallet: withdraw() hands over
+        // poolPairing(), unlocked until it is seeded, and the sweep locks the rest. IMD round 4, wording
+        // corrected in round 6 finding 3.
         require(IWitMin(WIT).transfer(address(sale), toSale), "WIT transfer to the sale failed");
         // Assert the end state rather than trusting the transfer: funded() is what buy() actually gates on.
         require(sale.funded(), "sale did not end up funded; buy() would revert for everyone");

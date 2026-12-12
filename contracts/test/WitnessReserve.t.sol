@@ -179,7 +179,7 @@ contract WitnessReserveTest is Test {
         vm.warp(original + 100 days);
 
         vm.prank(artist);
-        vm.expectRevert(WitnessReserve.NotLater.selector);
+        vm.expectRevert(WitnessReserve.AlreadyUnlocked.selector); // round 6: an open lock refuses any date
         res.extend(original + 1 days); // later than unlockAt, but already behind us
 
         assertTrue(res.unlocked(), "still unlocked, and honestly so");
@@ -204,18 +204,29 @@ contract WitnessReserveTest is Test {
         res.extend(later);
     }
 
-    function test_extending_after_unlock_relocks_the_reserve() public {
+    /// IMD round 6 finding 1. This used to assert the opposite: that an open lock could be closed again.
+    /// WitnessSale sweeps the pool pairing into an open lock on the ground that it is then the artist's to
+    /// release, and re-closing it after such a sweep left withdraw() paying 0 WIT. An open lock stays open.
+    function test_extend_refuses_once_the_lock_has_opened() public {
         vm.warp(res.unlockAt());
         assertTrue(res.unlocked());
 
+        uint256 later = block.timestamp + 365 days;
         vm.prank(artist);
-        res.extend(block.timestamp + 365 days);
+        vm.expectRevert(WitnessReserve.AlreadyUnlocked.selector);
+        res.extend(later);
 
-        assertFalse(res.unlocked(), "an unlocked reserve can be locked again, never the reverse");
-        uint256 deadline = res.unlockAt();
+        assertTrue(res.unlocked(), "an open lock stays open");
         vm.prank(artist);
-        vm.expectRevert(abi.encodeWithSelector(WitnessReserve.StillLocked.selector, deadline));
-        res.release(1 ether);
+        res.release(1 ether); // and still pays the beneficiary
+    }
+
+    function test_extend_still_works_one_second_before_the_lock_opens() public {
+        vm.warp(res.unlockAt() - 1);
+        uint256 later = block.timestamp + 365 days;
+        vm.prank(artist);
+        res.extend(later);
+        assertEq(res.unlockAt(), later);
     }
 
     // ───────────────────────── retire ─────────────────────────

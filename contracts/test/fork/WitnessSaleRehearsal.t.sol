@@ -26,7 +26,7 @@ contract ArtistCaller {
 /// has only ever run against a mock.
 ///
 /// Run with:
-///   MAINNET_RPC_URL=<url> FORK_BLOCK=<n> forge test --match-path test/fork/WitnessSaleRehearsal.t.sol
+///   MAINNET_RPC_URL=<url> [FORK_BLOCK=<n>, default the live head] forge test --match-path test/fork/WitnessSaleRehearsal.t.sol
 contract WitnessSaleRehearsal is Test {
     address constant WIT = 0xFBA0c16c438153bAf330fB080903e8b34F7f84F9;
     address constant ARTIST = 0xa20beb377b1c0326c62D0AF7F5a1a79F1DF54AbC;
@@ -41,7 +41,11 @@ contract WitnessSaleRehearsal is Test {
     function setUp() public {
         string memory rpc = vm.envOr("MAINNET_RPC_URL", string(""));
         if (bytes(rpc).length == 0) return; // skipped without an RPC; every test guards on this
-        vm.createSelectFork(rpc, vm.envOr("FORK_BLOCK", uint256(0)));
+        // FORK_BLOCK unset means the LIVE head, which is what this suite rehearses against. It used to pass
+        // 0 to the two-argument form, which is block 0, where WIT has no code. IMD round 6 finding 9.
+        uint256 forkBlock = vm.envOr("FORK_BLOCK", uint256(0));
+        if (forkBlock == 0) vm.createSelectFork(rpc);
+        else vm.createSelectFork(rpc, forkBlock);
 
         // The script broadcasts AS ARTIST, so ARTIST's REAL mainnet balance is both what the preflight
         // reads and what the transfer debits. Nothing is dealt: this is the wallet the launch will use.

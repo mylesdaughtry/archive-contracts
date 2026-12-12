@@ -21,7 +21,8 @@ interface IERC20Min {
 ///             require it, so a sale funded by hand without it would put only the second term in here.
 ///           - The artist calls withdraw() before this lock opens. If they do not, the sale stops holding
 ///             the pairing back at that point and a sweep moves poolPairing() in here too. The lock is
-///             open by then and pays only the artist, so the pairing still reaches them, by release().
+///             open by then, pays only the artist, and cannot be closed again (extend() refuses once it
+///             has opened), so the pairing still reaches them, by release(). IMD round 6 finding 1.
 ///           - The artist does not fill the remaining room from their own wallets. Each ETH they add takes
 ///             4,500,000 out of this figure: see WitnessSale trust assumption 1.
 ///
@@ -42,8 +43,9 @@ interface IERC20Min {
 ///         only. There is no owner, no admin, no pause, no rescue, and no way to shorten the lock:
 ///
 ///           release(amount)  only at or after unlockAt, only to BENEFICIARY, and only WIT.
-///           extend(newTime)  pushes unlockAt LATER. It can never move earlier, so the published date is a
-///                            worst case for holders, never a best case.
+///           extend(newTime)  pushes unlockAt LATER, and only while the lock is still closed. It can never
+///                            move earlier, so the published date is a worst case for holders, never a
+///                            best case. Once the lock has opened it stays open.
 ///           retire(amount)   sends WIT to a dead address at any time, even while locked. Giving up tokens
 ///                            early is strictly good for holders, so it needs no timelock.
 ///
@@ -82,6 +84,7 @@ contract WitnessReserve {
     error NotBeneficiary();
     error StillLocked(uint256 unlocksAt);
     error NotLater();
+    error AlreadyUnlocked();
     error TooFar();
     error ZeroValue();
     error TransferFailed();
@@ -128,14 +131,20 @@ contract WitnessReserve {
         emit Released(amount, WIT.balanceOf(address(this)));
     }
 
-    /// @notice Push the unlock date further out. One-way: a date can never be brought closer, so the
-    ///         published deadline is the earliest the reserve can ever move.
+    /// @notice Push the unlock date further out, while the lock is still closed. One-way: a date can never
+    ///         be brought closer, so the published deadline is the earliest the reserve can ever move. Once
+    ///         the lock has opened it cannot be closed again.
     function extend(uint256 newUnlockAt) external onlyBeneficiary {
+        // An OPEN lock stays open. WitnessSale stops holding the pool pairing back once this lock opens, on
+        // the ground that WIT swept into an open lock is the artist's to release. Re-closing the lock after
+        // such a sweep put the pairing back behind a timelock that withdraw() could no longer pay from, and
+        // a permissionless sweep decides that ordering, not the artist. Refusing here makes the sale's
+        // equivalence hold for good, not just at the instant of the sweep. It also covers what the old
+        // "must be in the future" check was for: after unlock no date can be accepted, so nothing can emit
+        // Extended while release() still works in the same block. IMD round 6 finding 1.
+        if (unlocked()) revert AlreadyUnlocked();
+        // Before unlock, unlockAt > block.timestamp, so "later than unlockAt" is also "in the future".
         if (newUnlockAt <= unlockAt) revert NotLater();
-        // Also must be in the FUTURE. After unlock, any date between the old deadline and now satisfies
-        // "later" while locking nothing: the call would emit Extended and release() would still work in the
-        // same block, so anyone watching the event for a relock would be reading a lie.
-        if (newUnlockAt <= block.timestamp) revert NotLater();
         // A mistyped millisecond timestamp would otherwise lock the balance for tens of thousands of years
         // with no owner, no pause and no rescue. retire() would be the only exit left.
         if (newUnlockAt > block.timestamp + MAX_EXTENSION) revert TooFar();
