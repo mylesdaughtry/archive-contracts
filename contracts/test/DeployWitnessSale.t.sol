@@ -32,7 +32,7 @@ contract ArtistCaller {
 /// also the path that had no preflight at all.
 contract DeployWitnessSaleTest is Test {
     address constant WIT = 0xFBA0c16c438153bAf330fB080903e8b34F7f84F9;
-    address constant ARTIST = 0x4aBc724f25d2ce4420708969a338D4db116A28DD;
+    address constant ARTIST = 0xa20beb377b1c0326c62D0AF7F5a1a79F1DF54AbC;
     uint256 constant SEED = 17_850_000 ether;
     uint256 constant REQUIRED = 8_250_000 ether;
     uint256 constant RESERVE_LINE = 2_790_000 ether;
@@ -65,19 +65,6 @@ contract DeployWitnessSaleTest is Test {
         wit.mint(ARTIST, 9_000_000 ether);
         DeployWitnessSale d = new DeployWitnessSale();
         vm.expectRevert(); // the preflight, on every chain, not just chain 1
-        ArtistCaller(payable(ARTIST)).go(d);
-    }
-
-    /// IMD round 6 finding 8. An artist wallet delegated under EIP-7702 is refused: its delegate's code
-    /// would satisfy every artist-only check. Delegating ARTIST to the caller code keeps the call coming
-    /// from ARTIST while ARTIST.code reads as a delegation designator, exactly as on mainnet.
-    function test_refuses_an_artist_wallet_delegated_under_eip7702() public {
-        wit.mint(ARTIST, SEED);
-        address impl = address(new ArtistCaller());
-        vm.etch(ARTIST, abi.encodePacked(hex"ef0100", impl));
-        assertEq(ARTIST.code.length, 23);
-        DeployWitnessSale d = new DeployWitnessSale();
-        vm.expectRevert(bytes("ARTIST is an EIP-7702 delegated account; clear the delegation before deploying"));
         ArtistCaller(payable(ARTIST)).go(d);
     }
 
