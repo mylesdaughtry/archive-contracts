@@ -40,17 +40,23 @@ interface IWitMin {
 ///             17,850,000 seed budget the launch would be unfundable -- checked below.
 ///           - A capped 0.25 ETH backer receives 625,000 WIT, 2.98% of the 21,000,000 supply.
 ///
-///         FUNDING. A sale holding no WIT reverts every buy (Underfunded), so this script transfers
-///         witRequired() from the broadcaster immediately after deploy. That means the artist must already
-///         hold the seed (authorizeSeed) before running this. On chain 1 an underfunded deploy is refused
-///         outright rather than leaving a live-but-broken contract on mainnet.
+///         FUNDING. A sale that does not hold every outcome's WIT reverts every buy (Underfunded), so this
+///         script sends ONE transfer of 17,640,000 into the sale immediately after deploy: witRequired()
+///         8,250,000 + maxPoolPairing() 6,600,000 + the 2,790,000 reserve line. The lock starts empty and
+///         is filled by sweepUnsold. The artist must already hold the seed (authorizeSeed). On EVERY chain
+///         the run refuses a wallet holding less than 17,640,000, or more than 17,850,000, because any
+///         excess over the earmark would stay unlocked; after funding it reads the wallet again and
+///         refuses unless at most the 210,000 earmark is left.
 ///
 ///         Signing: pass the wallet with --ledger / --account <name>. The script never reads a raw key;
 ///         vm.startBroadcast() uses the forge signer, and that wallet MUST equal ARTIST.
 ///
 ///         AFTER a successful close (artist, off this script -- needs a confidential-AMM client):
-///           1. withdraw() -> the raised ETH. It pays the contract's whole balance, which can exceed
-///              `raised` if anyone forced ETH in. Do NOT pair "that ETH": pair the amounts below.
+///           1. withdraw() -> the raised ETH AND poolPairing() WIT, together. Call it before the reserve
+///              opens (180 days from deploy): until then the sale holds the pairing for you whatever
+///              anyone sweeps, and after it a sweep may move the pairing into the (by then open) lock,
+///              which you would have to release() first. It pays the contract's whole ETH balance, which
+///              can exceed `raised` if anyone forced ETH in. Do NOT pair "that ETH": pair the amounts below.
 ///           2. Pair sale.poolPairing() WIT against sale.pairingEth() ETH and add it as pool liquidity.
 ///              Read BOTH from the contract; do not recompute them. They are rounded down to the pool's
 ///              1e10 unit scale, and a raise that is not a whole multiple of it makes the hand-computed
@@ -98,9 +104,9 @@ contract DeployWitnessSale is Script {
     ///      reach the artist. Stays in the artist's wallet until a confirmed address exists.
     uint256 constant EARMARK = 210_000 ether;
     /// @dev The reserve line: what is left of the seed once the sale, the maximum pool pairing and the
-    ///      earmark are accounted for. This is transferred INTO the timelock during the deploy. Before
-    ///      IMD f5f3b90a finding 1 nothing moved it, so at a full raise sweepUnsold had nothing to sweep
-    ///      and the header's "swept into a WitnessReserve timelock" was false.
+    ///      earmark are accounted for. It is transferred into the SALE with everything else, and reaches
+    ///      the timelock only through sweepUnsold, so a failed raise returns it through recover() instead
+    ///      of stranding it. Funded() does not require it; this script is the only thing that sends it.
     uint256 constant RESERVE_LINE = 2_790_000 ether;
 
     function run() external {
@@ -150,19 +156,26 @@ contract DeployWitnessSale is Script {
         address broadcaster = msg.sender;
         require(broadcaster == ARTIST, "broadcasting wallet is not ARTIST");
 
-        // On mainnet the artist must hold enough for BOTH halves. Checking only the sale's share would let
-        // a deploy succeed that leaves nothing to pair into the pool, so the curve could never open at the
-        // price the sale promised and every backer would be stranded. IMD 4096947 finding 3.
+        // The artist must hold enough for the sale, the pool AND the reserve line. Checking only the sale's
+        // share would let a deploy succeed that leaves nothing to pair into the pool, so the curve could
+        // never open at the price the sale promised. IMD 4096947 finding 3.
         uint256 held = IWitMin(WIT).balanceOf(broadcaster);
+        uint256 toSale = required + poolPairing + RESERVE_LINE; // 17,640,000
         // Checked on EVERY chain, not just mainnet. The chain gate meant a testnet rehearsal could deploy a
         // funded, buyable sale with nothing behind it and still report success, reproducing the exact state
         // round 3 called a medium while appearing to pass. IMD round 4.
-        require(
-            held >= required + poolPairing + RESERVE_LINE,
-            "artist holds less WIT than sale + pool + reserve need: run authorizeSeed first"
-        );
+        require(held >= toSale, "artist holds less WIT than sale + pool + reserve need: run authorizeSeed first");
+        // And an UPPER bound. Whatever the transfer does not take stays in the wallet unlocked, and the
+        // header promises that is at most the earmark. A wallet holding more would deploy cleanly and keep
+        // the excess. Holding LESS than toSale + EARMARK is allowed: it means the earmark was already sent
+        // to its recipient, and the wallet ends with less unlocked WIT, not more. IMD round 5 finding 2.
+        require(held <= toSale + EARMARK, "artist holds more WIT than sale + pool + reserve + earmark; the excess would stay unlocked");
 
-        vm.startBroadcast();
+        // Broadcast AS the artist, explicitly. A bare startBroadcast() spends from forge's default sender,
+        // which is the artist on a real run (--sender / --account) but is not under a test harness, so the
+        // balance this script checks and the balance the transfer debits could be different wallets and the
+        // post-funding check below would be reading one the transfer never touched.
+        vm.startBroadcast(ARTIST);
 
         // The sale DEPLOYS its own timelock, so the binding is provable from the sale's creation and no
         // deploy can bind the wrong thing. This script no longer constructs one. IMD f5f3b90a finding 2.
@@ -179,7 +192,7 @@ contract DeployWitnessSale is Script {
         require(sale.POOL_RATE_PER_ETH() == POOL_RATE_PER_ETH, "pool rate not published on the sale");
         require(sale.targetOpenPriceBps() == 12500, "the published open price is not 1.25x entry");
 
-        // ONE transfer, of required + RESERVE_LINE, into the SALE. Not two, and not into the lock.
+        // ONE transfer, of required + poolPairing + RESERVE_LINE, into the SALE. Not two, and not into the lock.
         //
         // Round 3 asked why the lock was never funded; the answer then was to transfer the reserve line
         // straight into it at deploy. That created a worse problem (IMD round 4 medium): the line entered
@@ -192,10 +205,9 @@ contract DeployWitnessSale is Script {
         // full raise where the old code swept nothing. recover() returns it after a failure. And because it
         // is one transfer rather than two independent ones, the off-chain-1 gap closes too: there is no
         // balance that funds the sale while leaving the lock empty, on any chain.
-        // required + the whole pool budget + the reserve line = 17,640,000, leaving the artist exactly
-        // the 210,000 earmark. The sale custodies the pool budget so it is never an unlocked wallet
-        // balance; withdraw() hands over poolPairing() and the sweep locks the rest. IMD round 4.
-        uint256 toSale = required + poolPairing + RESERVE_LINE;
+        // required + the whole pool budget + the reserve line = 17,640,000. The sale custodies the pool
+        // budget so it is never an unlocked wallet balance; withdraw() hands over poolPairing() and the
+        // sweep locks the rest. IMD round 4.
         require(IWitMin(WIT).transfer(address(sale), toSale), "WIT transfer to the sale failed");
         // Assert the end state rather than trusting the transfer: funded() is what buy() actually gates on.
         require(sale.funded(), "sale did not end up funded; buy() would revert for everyone");
@@ -203,7 +215,13 @@ contract DeployWitnessSale is Script {
             IWitMin(WIT).balanceOf(address(sale)) >= toSale,
             "sale does not hold the pool budget and reserve line; the sweep would have nothing to lock"
         );
-        require(SEED_BUDGET - toSale == EARMARK, "what stays in the wallet is not exactly the earmark");
+        // Read the WALLET, not constants. This used to be SEED_BUDGET - toSale == EARMARK, which is
+        // 17,850,000 - 17,640,000 == 210,000 from compile-time values and true whatever the wallet held.
+        // IMD round 5 finding 2.
+        require(
+            IWitMin(WIT).balanceOf(ARTIST) <= EARMARK,
+            "the wallet kept more than the earmark; that WIT is unlocked"
+        );
 
         vm.stopBroadcast();
 
@@ -215,10 +233,10 @@ contract DeployWitnessSale is Script {
         console2.log("fail deadline    ", sale.FAIL_DEADLINE());
         console2.log("1 ETH buys       ", WIT_PER_ETH);
         console2.log("0.25 ETH buys    ", (PER_WALLET_CAP * WIT_PER_ETH) / 1 ether);
+        console2.log("left in wallet   ", IWitMin(WIT).balanceOf(ARTIST));
         console2.log("SEED THE POOL AT ", POOL_RATE_PER_ETH);
         console2.log("  ...WIT per raised ETH. At a full cap that is:", poolPairing);
-        if (IWitMin(WIT).balanceOf(address(sale)) < required) {
-            console2.log("WARNING: sale is UNFUNDED -- every buy() reverts until it holds the WIT above.");
-        }
+        // The UNFUNDED warning that used to sit here compared the balance with `required` alone, below what
+        // funded() needs, and could never print: the funded() require above has already stopped the run.
     }
 }

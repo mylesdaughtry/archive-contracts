@@ -36,27 +36,34 @@ contract WitnessSaleRehearsal is Test {
 
     WitnessSale sale;
     WitnessReserve reserve;
-    address broadcaster;
+    uint256 artistHeldBefore;
 
     function setUp() public {
         string memory rpc = vm.envOr("MAINNET_RPC_URL", string(""));
         if (bytes(rpc).length == 0) return; // skipped without an RPC; every test guards on this
         vm.createSelectFork(rpc, vm.envOr("FORK_BLOCK", uint256(0)));
 
-        // vm.startBroadcast spends from tx.origin, not from ARTIST, so the seed has to sit there too.
-        // ARTIST keeps its real balance, which is what the script's preflight actually reads.
-        broadcaster = tx.origin;
-        deal(WIT, broadcaster, SEED);
+        // The script broadcasts AS ARTIST, so ARTIST's REAL mainnet balance is both what the preflight
+        // reads and what the transfer debits. Nothing is dealt: this is the wallet the launch will use.
+        artistHeldBefore = IWit(WIT).balanceOf(ARTIST);
         vm.etch(ARTIST, address(new ArtistCaller()).code);
 
         DeployWitnessSale d = new DeployWitnessSale();
-        uint256 n0 = vm.getNonce(broadcaster);
+        uint256 n0 = vm.getNonce(ARTIST);
         ArtistCaller(payable(ARTIST)).go(d);
-        sale = WitnessSale(payable(vm.computeCreateAddress(broadcaster, n0)));
+        sale = WitnessSale(payable(vm.computeCreateAddress(ARTIST, n0)));
         reserve = WitnessReserve(sale.RESERVE());
     }
 
     function _live() internal view returns (bool) { return address(sale) != address(0); }
+
+    /// IMD round 5 finding 2, against the artist's real wallet: what the deploy leaves behind is read
+    /// from chain, and is exactly the earmark.
+    function test_the_real_wallet_keeps_only_the_earmark() public {
+        if (!_live()) return;
+        assertEq(artistHeldBefore, SEED, "the artist's live balance is the full seed");
+        assertEq(IWit(WIT).balanceOf(ARTIST), 210_000 ether, "and after the deploy only the earmark remains");
+    }
 
     /// The headline claim: after the deploy, the reserve line is IN the lock, not in a wallet.
     function test_fork_deploy_funds_the_timelock() public view {
@@ -146,7 +153,7 @@ contract WitnessSaleRehearsal is Test {
         assertTrue(sale.succeeded(), "milestone met, clock expired");
 
         assertEq(sale.poolPairing(), 2_000_000 ether);
-        assertEq(sale.unpairedPoolBudget(), 4_600_000 ether, "this much pool WIT stays unlocked in the wallet");
+        assertEq(sale.unpairedPoolBudget(), 4_600_000 ether, "the pool budget the raise did not call for, which the sweep locks");
 
         vm.prank(ARTIST);
         sale.withdraw();

@@ -40,22 +40,22 @@ contract DeployWitnessSaleTest is Test {
     uint256 constant TO_SALE = REQUIRED + POOL_BUDGET + RESERVE_LINE; // 17,640,000
 
     MockWit wit;
-    address broadcaster;
 
     function setUp() public {
         vm.etch(WIT, address(new MockWit()).code);
         wit = MockWit(WIT);
         vm.etch(ARTIST, address(new ArtistCaller()).code);
-        broadcaster = tx.origin; // vm.startBroadcast spends from here, not from ARTIST
     }
 
+    /// The script broadcasts AS ARTIST, so the wallet its preflight reads is the wallet its transfer
+    /// debits. This harness used to mint to two addresses because a bare startBroadcast() spent from the
+    /// test's default sender, which made any check of the wallet's post-run balance meaningless.
     function _run(uint256 held) internal returns (WitnessSale sale, WitnessReserve reserve) {
-        wit.mint(ARTIST, held);      // what the script's preflight reads
-        wit.mint(broadcaster, held); // what the transfers actually move
+        wit.mint(ARTIST, held);
         DeployWitnessSale d = new DeployWitnessSale();
-        uint256 n0 = vm.getNonce(broadcaster);
+        uint256 n0 = vm.getNonce(ARTIST);
         ArtistCaller(payable(ARTIST)).go(d);
-        sale = WitnessSale(payable(vm.computeCreateAddress(broadcaster, n0)));
+        sale = WitnessSale(payable(vm.computeCreateAddress(ARTIST, n0)));
         reserve = WitnessReserve(sale.RESERVE());
     }
 
@@ -63,17 +63,34 @@ contract DeployWitnessSaleTest is Test {
     /// a funded, buyable sale with an empty lock and a run that reported success. IMD round 4.
     function test_refuses_a_balance_that_cannot_cover_the_reserve_line() public {
         wit.mint(ARTIST, 9_000_000 ether);
-        wit.mint(broadcaster, 9_000_000 ether);
         DeployWitnessSale d = new DeployWitnessSale();
         vm.expectRevert(); // the preflight, on every chain, not just chain 1
         ArtistCaller(payable(ARTIST)).go(d);
+    }
+
+    /// IMD round 5 finding 2. A wallet holding more than sale + pool + line + earmark used to deploy
+    /// cleanly and keep the excess unlocked, because the "earmark" check compared constants.
+    function test_refuses_a_wallet_that_would_keep_more_than_the_earmark() public {
+        wit.mint(ARTIST, 21_000_000 ether);
+        DeployWitnessSale d = new DeployWitnessSale();
+        vm.expectRevert(bytes("artist holds more WIT than sale + pool + reserve + earmark; the excess would stay unlocked"));
+        ArtistCaller(payable(ARTIST)).go(d);
+    }
+
+    /// Holding LESS than the full seed is allowed when the shortfall is the earmark: it has been sent to
+    /// its recipient already, and the wallet ends with less unlocked WIT, not more.
+    function test_an_earmark_already_sent_still_deploys_and_leaves_nothing_unlocked() public {
+        (WitnessSale sale,) = _run(TO_SALE);
+        assertTrue(sale.funded());
+        assertEq(wit.balanceOf(ARTIST), 0, "nothing left unlocked in the wallet");
     }
 
     /// The sale holds the reserve line; the lock starts EMPTY and is filled by the sweep.
     function test_funds_the_sale_with_the_reserve_line_included() public {
         (WitnessSale sale, WitnessReserve reserve) = _run(SEED);
         assertEq(wit.balanceOf(address(sale)), TO_SALE, "sale holds what it owes, the pool budget and the line");
-        assertEq(SEED - TO_SALE, 210_000 ether, "what the deploy leaves in the wallet is exactly the earmark");
+        // The WALLET's real balance, not SEED - TO_SALE: that was a constant and could not fail.
+        assertEq(wit.balanceOf(ARTIST), 210_000 ether, "the deploy leaves exactly the earmark in the wallet");
         assertTrue(sale.funded(), "and is buyable");
         assertEq(reserve.locked(), 0, "the lock is filled by sweepUnsold, not at deploy");
         assertEq(address(reserve.WIT()), WIT);
@@ -84,8 +101,7 @@ contract DeployWitnessSaleTest is Test {
     /// raise failed, because recover() only returns what the SALE holds. Everything must come back.
     function test_a_failed_raise_returns_every_token_to_the_artist() public {
         (WitnessSale sale, WitnessReserve reserve) = _run(SEED);
-        // recover() pays ARTIST, which in this harness is not the broadcaster the transfers came from.
-        uint256 before = wit.balanceOf(ARTIST);
+        uint256 before = wit.balanceOf(ARTIST); // the earmark, after funding
 
         address b = address(0xB0B);
         vm.deal(b, 0.25 ether);
@@ -137,7 +153,8 @@ contract DeployWitnessSaleTest is Test {
         assertEq(wit.balanceOf(address(sale)), 0, "nothing stranded");
     }
 
-    /// A weak raise locks the line plus everything unsold. The header publishes 8,540,000 for this case.
+    /// A weak raise locks the line, everything unsold, and the pool budget the raise did not call for.
+    /// The header publishes 13,140,000 for this case.
     function test_a_one_eth_close_locks_the_published_figure() public {
         (WitnessSale sale, WitnessReserve reserve) = _run(SEED);
         for (uint256 i; i < 4; i++) {

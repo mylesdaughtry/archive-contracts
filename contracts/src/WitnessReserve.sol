@@ -10,23 +10,29 @@ interface IERC20Min {
 ///
 /// @notice WHY THIS EXISTS. The backer sale sells WIT at 2,500,000 per ETH while the pool is seeded at the
 ///         LOWER rate of 2,000,000 per raised ETH, which is what opens the curve 1.25x above backer entry.
-///         Whatever neither consumes is the remainder:
+///         Whatever neither consumes is the remainder, and WitnessSale.sweepUnsold moves it in here:
 ///
 ///             locked = 2,790,000 + 4,500,000 x (3.3 - raised)
 ///
 ///         That is 2,790,000 at a full 3.3 ETH close and 13,140,000 at the 1 ETH milestone: LARGER when
-///         the raise is weaker. Both are what sweepUnsold moves in on its own, with no hand step: the sale
-///         holds the pool budget as well as what it owes buyers, so everything the raise did not call for
-///         ends up here.
+///         the raise is weaker. The figure holds under three conditions, stated because earlier versions
+///         of this header promised more than the code does (IMD round 5 finding 5):
+///           - The 2,790,000 is in the sale because the DEPLOY SCRIPT sent it. The sale's funded() does not
+///             require it, so a sale funded by hand without it would put only the second term in here.
+///           - The artist calls withdraw() before this lock opens. If they do not, the sale stops holding
+///             the pairing back at that point and a sweep moves poolPairing() in here too. The lock is
+///             open by then and pays only the artist, so the pairing still reaches them, by release().
+///           - The artist does not fill the remaining room from their own wallets. Each ETH they add takes
+///             4,500,000 out of this figure: see WitnessSale trust assumption 1.
 ///
-///         TWO AMOUNTS ARE DELIBERATELY NOT IN HERE, and earlier versions of this header counted them:
+///         TWO AMOUNTS ARE NOT IN HERE when those conditions hold, and earlier versions counted them:
 ///           - The 210,000 earmarked for Tacit's founder. It is held outside the lock on purpose, because
 ///             a locked gift could only ever reach the artist. It is unlocked until it is sent.
 ///           - The pairing itself: poolPairing(), which withdraw() hands to the artist to seed the pool
 ///             with. That is 2,000,000 at a 1 ETH close. It leaves the sale to do its job, and the
 ///             4,600,000 the raise did not call for is swept in here instead.
 ///         This header previously published 3,000,000 and 13,350,000, which counted the earmark as locked
-///         and assumed that hand step had run. Neither is a balance this lock ever reaches (IMD round 4).
+///         and assumed a hand step had run. Neither is a balance this lock ever reaches (IMD round 4).
 ///
 ///         The remainder is otherwise a visible, eight-figure balance in one wallet, and holders cannot
 ///         tell an undeployed remainder apart from a team allocation waiting to be sold. What this contract
