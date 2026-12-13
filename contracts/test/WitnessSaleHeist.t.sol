@@ -273,7 +273,7 @@ contract WitnessSaleHeistTest is Test {
         h = new HeistHandler(s, wit, artist);
         wit.transfer(h.donor(), 3_150_000 ether);
         vm.prank(artist);
-        wit.transfer(address(s), 17_640_000 ether); // exactly what the deploy script sends
+        wit.transfer(address(s), 17_850_000 ether); // exactly what the deploy script sends
 
         targetContract(address(h));
     }

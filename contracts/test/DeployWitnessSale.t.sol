@@ -35,9 +35,9 @@ contract DeployWitnessSaleTest is Test {
     address constant ARTIST = 0xa20beb377b1c0326c62D0AF7F5a1a79F1DF54AbC;
     uint256 constant SEED = 17_850_000 ether;
     uint256 constant REQUIRED = 8_250_000 ether;
-    uint256 constant RESERVE_LINE = 2_790_000 ether;
+    uint256 constant RESERVE_LINE = 3_000_000 ether;
     uint256 constant POOL_BUDGET = 6_600_000 ether;
-    uint256 constant TO_SALE = REQUIRED + POOL_BUDGET + RESERVE_LINE; // 17,640,000
+    uint256 constant TO_SALE = REQUIRED + POOL_BUDGET + RESERVE_LINE; // 17,850,000, the whole seed
 
     MockWit wit;
 
@@ -68,19 +68,26 @@ contract DeployWitnessSaleTest is Test {
         ArtistCaller(payable(ARTIST)).go(d);
     }
 
-    /// IMD round 5 finding 2. A wallet holding more than sale + pool + line + earmark used to deploy
-    /// cleanly and keep the excess unlocked, because the "earmark" check compared constants.
-    function test_refuses_a_wallet_that_would_keep_more_than_the_earmark() public {
+    /// IMD round 5 finding 2. A wallet holding more than sale + pool + line used to deploy cleanly and
+    /// keep the excess unlocked. Since the 1% earmark was withdrawn, the ceiling is the seed itself.
+    function test_refuses_a_wallet_that_would_keep_any_wit_unlocked() public {
         wit.mint(ARTIST, 21_000_000 ether);
         DeployWitnessSale d = new DeployWitnessSale();
-        vm.expectRevert(bytes("artist holds more WIT than sale + pool + reserve + earmark; the excess would stay unlocked"));
+        vm.expectRevert(bytes("artist holds more WIT than sale + pool + reserve; the excess would stay unlocked"));
         ArtistCaller(payable(ARTIST)).go(d);
     }
 
-    /// Holding LESS than the full seed is allowed when the shortfall is the earmark: it has been sent to
-    /// its recipient already, and the wallet ends with less unlocked WIT, not more.
-    function test_an_earmark_already_sent_still_deploys_and_leaves_nothing_unlocked() public {
-        (WitnessSale sale,) = _run(TO_SALE);
+    /// No earmark: the whole seed goes into the sale, so even one wei short is refused.
+    function test_refuses_a_wallet_one_wei_short_of_the_seed() public {
+        wit.mint(ARTIST, SEED - 1);
+        DeployWitnessSale d = new DeployWitnessSale();
+        vm.expectRevert(bytes("artist holds less WIT than sale + pool + reserve need: run authorizeSeed first"));
+        ArtistCaller(payable(ARTIST)).go(d);
+    }
+
+    /// The exact seed deploys and leaves the wallet empty.
+    function test_the_exact_seed_deploys_and_leaves_nothing_unlocked() public {
+        (WitnessSale sale,) = _run(SEED);
         assertTrue(sale.funded());
         assertEq(wit.balanceOf(ARTIST), 0, "nothing left unlocked in the wallet");
     }
@@ -90,7 +97,7 @@ contract DeployWitnessSaleTest is Test {
         (WitnessSale sale, WitnessReserve reserve) = _run(SEED);
         assertEq(wit.balanceOf(address(sale)), TO_SALE, "sale holds what it owes, the pool budget and the line");
         // The WALLET's real balance, not SEED - TO_SALE: that was a constant and could not fail.
-        assertEq(wit.balanceOf(ARTIST), 210_000 ether, "the deploy leaves exactly the earmark in the wallet");
+        assertEq(wit.balanceOf(ARTIST), 0, "the deploy leaves no WIT in the wallet");
         assertTrue(sale.funded(), "and is buyable");
         assertEq(reserve.locked(), 0, "the lock is filled by sweepUnsold, not at deploy");
         assertEq(address(reserve.WIT()), WIT);
@@ -101,7 +108,7 @@ contract DeployWitnessSaleTest is Test {
     /// raise failed, because recover() only returns what the SALE holds. Everything must come back.
     function test_a_failed_raise_returns_every_token_to_the_artist() public {
         (WitnessSale sale, WitnessReserve reserve) = _run(SEED);
-        uint256 before = wit.balanceOf(ARTIST); // the earmark, after funding
+        uint256 before = wit.balanceOf(ARTIST); // zero, after funding
 
         address b = address(0xB0B);
         vm.deal(b, 0.25 ether);
@@ -154,7 +161,7 @@ contract DeployWitnessSaleTest is Test {
     }
 
     /// A weak raise locks the line, everything unsold, and the pool budget the raise did not call for.
-    /// The header publishes 13,140,000 for this case.
+    /// The header publishes 13,350,000 for this case.
     function test_a_one_eth_close_locks_the_published_figure() public {
         (WitnessSale sale, WitnessReserve reserve) = _run(SEED);
         for (uint256 i; i < 4; i++) {
@@ -176,8 +183,8 @@ contract DeployWitnessSaleTest is Test {
         }
         sale.sweepUnsold();
 
-        // 2,790,000 line + 5,750,000 unsold + 4,600,000 of pool budget the raise never called for
-        assertEq(reserve.locked(), 13_140_000 ether, "the figure the auditors said should be locked");
+        // 3,000,000 line + 5,750,000 unsold + 4,600,000 of pool budget the raise never called for
+        assertEq(reserve.locked(), 13_350_000 ether, "the figure the auditors said should be locked");
         assertEq(wit.balanceOf(address(sale)), 0, "nothing stranded");
     }
 }

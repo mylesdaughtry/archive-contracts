@@ -31,7 +31,7 @@ contract WitnessSaleRehearsal is Test {
     address constant WIT = 0xFBA0c16c438153bAf330fB080903e8b34F7f84F9;
     address constant ARTIST = 0xa20beb377b1c0326c62D0AF7F5a1a79F1DF54AbC;
     uint256 constant SEED = 17_850_000 ether;
-    uint256 constant RESERVE_LINE = 2_790_000 ether;
+    uint256 constant RESERVE_LINE = 3_000_000 ether;
     uint256 constant REQUIRED = 8_250_000 ether;
 
     WitnessSale sale;
@@ -62,11 +62,11 @@ contract WitnessSaleRehearsal is Test {
     function _live() internal view returns (bool) { return address(sale) != address(0); }
 
     /// IMD round 5 finding 2, against the artist's real wallet: what the deploy leaves behind is read
-    /// from chain, and is exactly the earmark.
-    function test_the_real_wallet_keeps_only_the_earmark() public {
+    /// from chain, and is nothing (the 1% earmark was withdrawn and is locked with the reserve line).
+    function test_the_real_wallet_keeps_no_wit() public {
         if (!_live()) return;
         assertEq(artistHeldBefore, SEED, "the artist's live balance is the full seed");
-        assertEq(IWit(WIT).balanceOf(ARTIST), 210_000 ether, "and after the deploy only the earmark remains");
+        assertEq(IWit(WIT).balanceOf(ARTIST), 0, "and after the deploy the wallet holds no WIT");
     }
 
     /// The headline claim: after the deploy, the reserve line is IN the lock, not in a wallet.
@@ -169,7 +169,7 @@ contract WitnessSaleRehearsal is Test {
         }
 
         sale.sweepUnsold(); // permissionless: anyone may call it
-        assertEq(reserve.locked(), 13_140_000 ether, "line + unsold + the pool budget the raise never used");
+        assertEq(reserve.locked(), 13_350_000 ether, "line + unsold + the pool budget the raise never used");
         assertEq(IWit(WIT).balanceOf(address(sale)), 0, "nothing stranded");
     }
 

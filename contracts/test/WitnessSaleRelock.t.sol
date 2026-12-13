@@ -45,7 +45,7 @@ contract WitnessSaleRelockTest is Test {
             address(wit), artist, 2_500_000 ether, 1 ether, 3.3 ether, 24 hours, 24 hours,
             0.25 ether, 180 days, 72 hours, 2_000_000 ether
         );
-        wit.mint(address(s), 17_640_000 ether); // exactly what DeployWitnessSale sends
+        wit.mint(address(s), 17_850_000 ether); // exactly what DeployWitnessSale sends
         r = WitnessReserve(s.RESERVE());
         for (uint256 i; i < 4; i++) {
             address b = address(uint160(0xB0B0 + i));

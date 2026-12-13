@@ -39,7 +39,7 @@ contract WitnessSaleInvariantTest is Test {
     uint256 constant WALLET_CAP = 0.25 ether;
     uint256 constant GRACE = 72 hours;
     uint256 constant RESERVE_LOCK = 180 days;
-    uint256 constant RESERVE_LINE = 2_790_000 ether;
+    uint256 constant RESERVE_LINE = 3_000_000 ether;
 
     address artist = address(0xA27);
     address stranger = address(0x5757);

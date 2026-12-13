@@ -28,7 +28,7 @@ contract LapsedPairingTest is Test {
         wit = new MockWitP();
         s = new WitnessSale(address(wit), artist, 2_500_000 ether, 1 ether, 3.3 ether, 24 hours, 24 hours,
             0.25 ether, 180 days, 72 hours, 2_000_000 ether);
-        wit.mint(address(s), 17_640_000 ether);
+        wit.mint(address(s), 17_850_000 ether);
     }
 
     function _buy(uint256 n) internal {

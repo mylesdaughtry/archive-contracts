@@ -72,20 +72,12 @@ interface IERC20Min {
 ///           | 8,250,000 | 39.3% | backers, through this sale at 2,500,000 per ETH                        |
 ///           | 6,600,000 | 31.4% | paired into the pool at 2,000,000 per raised ETH (the public float)    |
 ///           | 3,150,000 | 15.0% | backing-weighted airdrop to Archive holders, dripped at FDV milestones |
-///           |   210,000 |  1.0% | EARMARKED for Tacit's founder, who built the rail WITNESS runs on     |
-///           | 2,790,000 | 13.3% | reserve: locked until RESERVE.unlockAt(), releasable only to the artist|
+///           | 3,000,000 | 14.3% | reserve: locked until RESERVE.unlockAt(), releasable only to the artist|
 ///           |         0 |  0.0% | artist / team allocation claimable at launch                          |
 ///
-///         THE 1% EARMARK. 210,000 WIT is set aside for Tacit's founder, who built the ConfidentialPool
-///         (0x000000000Ed1eabD231Be41d93b719056F7febFC) that WITNESS trades on, published at
-///         github.com/z0r0z/tacit. It is a gift for the rail, not a fee, not owed, and not requested. It is
-///         held OUTSIDE the reserve, unsent in the artist's wallet or already sent to its recipient (the
-///         deploy script accepts either and cannot tell them apart), so it can still move: no recipient
-///         address has been confirmed by the recipient, and this project does not hardcode an address
-///         inferred from a social profile. Keeping it inside the timelock would mean it could only ever
-///         reach the artist, and only after the unlock date, which is not a gift to anyone else. The cost
-///         of that choice, stated plainly: this 210,000 is NOT timelocked and is an unlocked balance until
-///         it is sent. It is a stated intention backed by nothing but this paragraph.
+///         NO EARMARK. An earlier version set 210,000 WIT (1%) aside for Tacit's founder, outside the lock.
+///         The artist withdrew that gift on 2026-12-13; the 210,000 is part of the 3,000,000 reserve line
+///         and is timelocked with it. Nothing of the seed stays unlocked in the artist's wallet.
 ///
 ///         NOTHING IS CLAIMABLE BY THE ARTIST AT LAUNCH, and the reserve is not a zero. Said plainly,
 ///         because the previous wording ("no artist allocation, not vested, not locked, not deferred")
@@ -96,10 +88,10 @@ interface IERC20Min {
 ///             "For future paired liquidity" is an intention this code does not enforce. The lock is real
 ///             and one-way; what it buys is 180 days, not a different owner. It is largest when the raise
 ///             is weakest.
-///           - What the lock holds after the sweep is 2,790,000 + 4,500,000 x (3.3 - raised): 2,790,000 at
-///             a full close and 13,140,000 at a 1 ETH close. That figure rests on three conditions, stated
+///           - What the lock holds after the sweep is 3,000,000 + 4,500,000 x (3.3 - raised): 3,000,000 at
+///             a full close and 13,350,000 at a 1 ETH close. That figure rests on three conditions, stated
 ///             here rather than assumed (IMD round 5 finding 5):
-///               a. The 2,790,000 is in the sale because the DEPLOY SCRIPT sends it. funded() requires only
+///               a. The 3,000,000 is in the sale because the DEPLOY SCRIPT sends it. funded() requires only
 ///                  witRequired() + maxPoolPairing(), so a sale funded by hand without the line is buyable,
 ///                  and its lock would hold the 4,500,000 x (3.3 - raised) term alone.
 ///               b. The artist calls withdraw() before RESERVE opens. If they do not, the sale stops holding
@@ -109,9 +101,9 @@ interface IERC20Min {
 ///               c. The artist does not fill the remaining room from their own wallets. Each ETH they add
 ///                  takes 4,500,000 out of this figure: see trust assumption 1.
 ///           - How it gets there: the deploy funds the SALE with witRequired() + maxPoolPairing() +
-///             2,790,000 = 17,640,000 in one transfer, and sweepUnsold moves everything above what buyers
+///             3,000,000 = 17,850,000 in one transfer, and sweepUnsold moves everything above what buyers
 ///             are still owed and the pairing into RESERVE. The surplus above buyers alone is NOT the line:
-///             at a full raise it is 9,390,000, of which 6,600,000 is the pairing. An earlier version
+///             at a full raise it is 9,600,000, of which 6,600,000 is the pairing. An earlier version
 ///             transferred the line straight into the lock at deploy, which stranded it for 180 days
 ///             whenever the raise FAILED, because recover() only returns what the sale holds (IMD round 4
 ///             medium).
@@ -120,10 +112,9 @@ interface IERC20Min {
 ///             2,000,000 out and 4,600,000 locked, subject to condition c. Until round 4 the whole 6,600,000
 ///             sat unlocked in the artist's wallet with only a view and an instruction covering the
 ///             remainder (IMD round 4 finding 4).
-///           - The unlocked WIT the artist's wallet holds at launch is at most the 210,000 earmark, which the
-///             deploy script checks against the wallet's real balance after funding (it cannot see where
-///             WIT already moved out of the wallet went), plus the pairing between withdraw() and the
-///             moment it is seeded into the pool.
+///           - The unlocked WIT the artist's wallet holds at launch is zero, which the deploy script checks
+///             against the wallet's real balance after funding (it cannot see where WIT already moved out of
+///             the wallet went), plus the pairing between withdraw() and the moment it is seeded into the pool.
 ///
 ///         The honest exception: see trust assumption 1. If the artist buys through their own wallets they
 ///         hold backer WIT like any other backer, unlocked, and nothing on chain distinguishes that from a
@@ -158,7 +149,7 @@ interface IERC20Min {
 ///                  budget into ARTIST. That 2,000,000 is meant for seeding, but it is an unlocked balance
 ///                  until it is seeded, and nothing on chain makes the artist seed all of it. Filling a
 ///                  1 ETH raise to the cap this way keeps 10,350,000 (49.3% of supply) out of a lock that
-///                  would otherwise hold 13,140,000, at gas cost. IMD round 5 finding 6.
+///                  would otherwise hold 13,350,000, at gas cost. IMD round 5 finding 6.
 ///              Blocking this on chain needs an allow-list, which this sale deliberately does not have.
 ///           2. PER_WALLET_CAP IS PER ADDRESS, NOT PER PERSON. `buy` accepts contract callers and the cap is
 ///              keyed on msg.sender, so one actor can fill the entire hard cap from throwaway addresses in a
@@ -223,8 +214,7 @@ contract WitnessSale {
     uint256 public immutable POOL_RATE_PER_ETH;
     /// @notice The timelock THIS contract created in its constructor, and the only place sweepUnsold can
     ///         send WIT. It ends up with the reserve line, whatever the raise did not sell, and the part of
-    ///         the pool budget the raise did not call for (unpairedPoolBudget). It never holds the 210,000
-    ///         earmark, which the deploy keeps out of the lock, unsent in the artist's wallet or already sent.
+    ///         the pool budget the raise did not call for (unpairedPoolBudget).
     address public immutable RESERVE;
     /// @notice How long after the sale closes claims open on their own, if the artist has not opened them.
     ///         Claims must NOT open the instant the sale closes: the artist still has to withdraw, wrap and
@@ -373,7 +363,7 @@ contract WitnessSale {
     ///         buyers (witRequired) plus the whole pool budget (maxPoolPairing). buy() refuses until it is.
     ///         It is expected to read FALSE after a healthy close, once withdraw(), a sweep or claims have
     ///         moved WIT out, while every remaining claim is still covered. Do not read it as a solvency
-    ///         check after the close (IMD round 6 finding 5). The 2,790,000 reserve line is NOT part of this;
+    ///         check after the close (IMD round 6 finding 5). The 3,000,000 reserve line is NOT part of this;
     ///         it is here because the deploy script sends it, and a sale funded by hand without it is still
     ///         buyable.
     function funded() public view returns (bool) {

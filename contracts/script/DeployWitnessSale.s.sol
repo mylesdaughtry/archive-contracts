@@ -33,20 +33,20 @@ interface IWitMin {
 ///         WHAT THE NUMBERS IMPLY (asserted below so a changed constant cannot ship quietly):
 ///           - 4 capped wallets reach the milestone; a 14th closes the cap (3.3 / 0.25 = 13.2).
 ///           - A full raise sells 8,250,000 WIT and pairs 6,600,000 into the pool, leaving
-///             17,850,000 - 14,850,000 = 3,000,000, which splits into the 2,790,000 RESERVE LINE that
-///             reaches the timelock and the 210,000 EARMARK that deliberately does not. Earlier versions
-///             of this line called the whole 3,000,000 "the reserve". Raising the backer rate therefore
+///             17,850,000 - 14,850,000 = 3,000,000, the RESERVE LINE, all of which reaches the timelock.
+///             (Until 2026-12-13, 210,000 of it was a 1% earmark for Tacit's founder kept outside the lock;
+///             the artist withdrew that gift and the 210,000 is now locked with the rest.) Raising the backer rate therefore
 ///             SHRINKS the reserve rather than the public float. If sale + pool ever exceeded the
 ///             17,850,000 seed budget the launch would be unfundable -- checked below.
 ///           - A capped 0.25 ETH backer receives 625,000 WIT, 2.98% of the 21,000,000 supply.
 ///
 ///         FUNDING. A sale that does not hold every outcome's WIT reverts every buy (Underfunded), so this
-///         script sends ONE transfer of 17,640,000 into the sale immediately after deploy: witRequired()
-///         8,250,000 + maxPoolPairing() 6,600,000 + the 2,790,000 reserve line. The lock starts empty and
-///         is filled by sweepUnsold. The artist must already hold the seed (authorizeSeed). On EVERY chain
-///         the run refuses a wallet holding less than 17,640,000, or more than 17,850,000, because any
-///         excess over the earmark would stay unlocked; after funding it reads the wallet again and
-///         refuses unless at most the 210,000 earmark is left.
+///         script sends ONE transfer of 17,850,000 into the sale immediately after deploy: witRequired()
+///         8,250,000 + maxPoolPairing() 6,600,000 + the 3,000,000 reserve line, i.e. the whole seed. The lock
+///         starts empty and is filled by sweepUnsold. The artist must already hold the seed (authorizeSeed).
+///         On EVERY chain the run refuses a wallet holding anything other than exactly 17,850,000, because
+///         any excess would stay unlocked; after funding it reads the wallet again and refuses unless it
+///         holds no WIT at all.
 ///
 ///         Signing: pass the wallet with --ledger / --account <name>. The script never reads a raw key;
 ///         vm.startBroadcast() uses the forge signer, and that wallet MUST equal ARTIST.
@@ -71,7 +71,7 @@ interface IWitMin {
 ///              your assertion. If you never call it, claims open on their own CLAIM_GRACE after the close.
 ///           4. Backers call claim() for their WIT. sweepUnsold() sends everything above what buyers are
 ///              owed to the RESERVE timelock, not to you; anyone may call it. At a full raise that is the
-///              2,790,000 reserve line; at a 1 ETH close it is 13,140,000, because the pool budget the
+///              3,000,000 reserve line; at a 1 ETH close it is 13,350,000, because the pool budget the
 ///              raise never called for is in the sale rather than your wallet.
 ///              Nothing is left for you to move by hand: the sale held the pool budget, withdraw() gave
 ///              you only what the raise called for, and the sweep locked the rest.
@@ -109,14 +109,11 @@ contract DeployWitnessSale is Script {
 
     /// @dev The seed the artist holds for the launch (85% of the 21,000,000 cap). Sale + pool both draw on it.
     uint256 constant SEED_BUDGET = 17_850_000 ether;
-    /// @dev Set aside for Tacit's founder and deliberately NOT locked, because a locked gift could only ever
-    ///      reach the artist. Stays in the artist's wallet until a confirmed address exists.
-    uint256 constant EARMARK = 210_000 ether;
-    /// @dev The reserve line: what is left of the seed once the sale, the maximum pool pairing and the
-    ///      earmark are accounted for. It is transferred into the SALE with everything else, and reaches
+    /// @dev The reserve line: what is left of the seed once the sale and the maximum pool pairing are
+    ///      accounted for. It is transferred into the SALE with everything else, and reaches
     ///      the timelock only through sweepUnsold, so a failed raise returns it through recover() instead
     ///      of stranding it. Funded() does not require it; this script is the only thing that sends it.
-    uint256 constant RESERVE_LINE = 2_790_000 ether;
+    uint256 constant RESERVE_LINE = 3_000_000 ether;
 
     function run() external {
         // ── preflight: refuse to broadcast anything that disagrees with the intended launch ──
@@ -145,12 +142,9 @@ contract DeployWitnessSale is Script {
         require(required == 8_250_000 ether, "witRequired drifted from 8,250,000");
         require(poolPairing == 6_600_000 ether, "pool pairing drifted from 6,600,000");
         require(required + poolPairing <= SEED_BUDGET, "price too high: sale + pool exceed the seed budget");
-        // 210,000 of this reserve (1% of supply) is earmarked for the author of Tacit and is unsent: see
-        // the WitnessSale header. The spendable remainder is 2,790,000.
-        require(SEED_BUDGET - required - poolPairing == 3_000_000 ether, "reserve drifted from 3,000,000 (2,790,000 line + 210,000 earmark)");
-        require(RESERVE_LINE + EARMARK == 3_000_000 ether, "reserve line + earmark drifted from 3,000,000");
-        require(RESERVE_LINE == 2_790_000 ether, "reserve line is not 2,790,000");
-        require(EARMARK == 210_000 ether, "earmark is not 210,000");
+        // The whole remainder is the reserve line: nothing of the seed stays outside the sale and the lock.
+        require(SEED_BUDGET - required - poolPairing == RESERVE_LINE, "reserve line is not the whole remainder of the seed");
+        require(RESERVE_LINE == 3_000_000 ether, "reserve line is not 3,000,000");
 
         // The backer premium: the curve must open ABOVE what backers paid, never below, or they are
         // underwater the moment it opens.
@@ -169,19 +163,16 @@ contract DeployWitnessSale is Script {
         // share would let a deploy succeed that leaves nothing to pair into the pool, so the curve could
         // never open at the price the sale promised. IMD 4096947 finding 3.
         uint256 held = IWitMin(WIT).balanceOf(broadcaster);
-        uint256 toSale = required + poolPairing + RESERVE_LINE; // 17,640,000
+        uint256 toSale = required + poolPairing + RESERVE_LINE; // 17,850,000, the whole seed
         // Checked on EVERY chain, not just mainnet. The chain gate meant a testnet rehearsal could deploy a
         // funded, buyable sale with nothing behind it and still report success, reproducing the exact state
         // round 3 called a medium while appearing to pass. IMD round 4.
         require(held >= toSale, "artist holds less WIT than sale + pool + reserve need: run authorizeSeed first");
         // And an UPPER bound. Whatever the transfer does not take stays in the wallet unlocked, and the
-        // header promises that is at most the earmark. A wallet holding more would deploy cleanly and keep
-        // the excess. Holding LESS than toSale + EARMARK is allowed: the earmark may already have been
-        // sent. The script cannot tell that from the artist moving it to a second wallet, so the headers
-        // say "unsent or already sent" rather than promising it is in this wallet (IMD round 6 finding 7).
+        // header promises that is nothing. A wallet holding more would deploy cleanly and keep the excess.
         // The ceiling has no headroom by design: before launch the only WIT outside this wallet is the
         // airdrop the curve holds, so nobody else has a wei to send here. IMD round 5 finding 2.
-        require(held <= toSale + EARMARK, "artist holds more WIT than sale + pool + reserve + earmark; the excess would stay unlocked");
+        require(held <= toSale, "artist holds more WIT than sale + pool + reserve; the excess would stay unlocked");
 
         // Broadcast AS the artist, explicitly. A bare startBroadcast() spends from forge's default sender,
         // which is the artist on a real run (--sender / --account) but is not under a test harness, so the
@@ -217,7 +208,7 @@ contract DeployWitnessSale is Script {
         // full raise where the old code swept nothing. recover() returns it after a failure. And because it
         // is one transfer rather than two independent ones, the off-chain-1 gap closes too: there is no
         // balance that funds the sale while leaving the lock empty, on any chain.
-        // required + the whole pool budget + the reserve line = 17,640,000. The sale custodies the pool
+        // required + the whole pool budget + the reserve line = 17,850,000. The sale custodies the pool
         // budget so only the part the raise calls for ever reaches a wallet: withdraw() hands over
         // poolPairing(), unlocked until it is seeded, and the sweep locks the rest. IMD round 4, wording
         // corrected in round 6 finding 3.
@@ -228,13 +219,9 @@ contract DeployWitnessSale is Script {
             IWitMin(WIT).balanceOf(address(sale)) >= toSale,
             "sale does not hold the pool budget and reserve line; the sweep would have nothing to lock"
         );
-        // Read the WALLET, not constants. This used to be SEED_BUDGET - toSale == EARMARK, which is
-        // 17,850,000 - 17,640,000 == 210,000 from compile-time values and true whatever the wallet held.
+        // Read the WALLET, not constants: compile-time arithmetic is true whatever the wallet held.
         // IMD round 5 finding 2.
-        require(
-            IWitMin(WIT).balanceOf(ARTIST) <= EARMARK,
-            "the wallet kept more than the earmark; that WIT is unlocked"
-        );
+        require(IWitMin(WIT).balanceOf(ARTIST) == 0, "the wallet kept WIT outside the sale; that WIT is unlocked");
 
         vm.stopBroadcast();
 

@@ -38,8 +38,9 @@ contract WitnessSaleHeistForkTest is Test {
             WIT, ARTIST, 2_500_000 ether, 1 ether, 3.3 ether, 24 hours, 24 hours, 0.25 ether, 180 days,
             72 hours, 2_000_000 ether
         );
+        // The deploy sends the whole seed; keep 1e12 wei back so the own-wrap test below has WIT to wrap.
         vm.prank(ARTIST);
-        IWitFork(WIT).transfer(address(sale), 17_640_000 ether);
+        IWitFork(WIT).transfer(address(sale), 17_850_000 ether - 1e12);
         held = IWitFork(WIT).balanceOf(address(sale));
         vm.deal(attacker, 10 ether);
     }
