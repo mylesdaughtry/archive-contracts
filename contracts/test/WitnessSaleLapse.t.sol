@@ -5,6 +5,10 @@ import {Test} from "forge-std/Test.sol";
 import {WitnessSale} from "src/WitnessSale.sol";
 
 contract MockWitP {
+    /// The WIT token's MINTER is the pool; this mock stands in for both, never retired unless told.
+    address public successor;
+    function MINTER() external view returns (address) { return address(this); }
+    function retire(address s) external { successor = s; }
     mapping(address => uint256) public balanceOf;
     function mint(address to, uint256 a) external { balanceOf[to] += a; }
     function transfer(address to, uint256 a) external returns (bool) {

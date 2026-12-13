@@ -264,6 +264,7 @@ contract WitnessSaleHeistTest is Test {
         // can burn). Split as on mainnet: 17,850,000 seed to the artist, 3,150,000 elsewhere (the donor
         // stands in for the curve's airdrop and is used to push stray WIT in).
         wit = new Witness(address(0xDEAD0001), address(this));
+        vm.etch(address(0xDEAD0001), address(new LiveGeneration()).code); // the sale reads successor() here
         s = new WitnessSale(
             address(wit), artist, RATE, 1 ether, 3.3 ether, 24 hours, 24 hours, 0.25 ether, 180 days,
             72 hours, 2_000_000 ether
@@ -403,4 +404,9 @@ contract WitnessSaleHeistTest is Test {
             vm.toString(h.nExtends()), ",", vm.toString(s.raised())
         ));
     }
+}
+
+/// A pool generation that has not been retired: the only thing the sale asks of WIT's MINTER.
+contract LiveGeneration {
+    function successor() external pure returns (address) { return address(0); }
 }

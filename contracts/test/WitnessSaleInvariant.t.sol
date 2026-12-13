@@ -75,7 +75,7 @@ contract WitnessSaleInvariantTest is Test {
         for (uint256 i; i < 16; i++) {
             // Read BEFORE the prank: a contract read between vm.prank and the call consumes the prank.
             if (s.raised() >= HARD) break;
-            uint256 amt = ((fillBits >> i) & 1) == 1 ? WALLET_CAP : bound(uint256(amounts[i]), 1, WALLET_CAP);
+            uint256 amt = ((fillBits >> i) & 1) == 1 ? WALLET_CAP : bound(uint256(amounts[i]), 1e10, WALLET_CAP) /* one pool unit is the least buy() takes */;
             address b = address(uint160(0xF00D + i));
             who[i] = b;
             vm.deal(b, amt);

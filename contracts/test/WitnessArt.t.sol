@@ -3,6 +3,7 @@ pragma solidity 0.8.36;
 
 import {Test, console2} from "forge-std/Test.sol";
 import {WitnessArt} from "../src/WitnessArt.sol";
+import {LibString} from "solady/utils/LibString.sol";
 
 /// Stands in for the pool's three readings; the test moves them day by day.
 contract MockArtPool {
@@ -127,5 +128,47 @@ contract WitnessArtTest is Test {
         g = gasleft();
         string memory uri = art.tokenURI(1);
         console2.log("tokenURI gas", g - gasleft(), "bytes", bytes(uri).length);
+    }
+
+    // ───────────── IMD 289986b ─────────────
+
+    /// Finding 1: a dust add (the smallest founding add, 1,001 units a side) cannot start the window.
+    function test_dust_market_cannot_start_the_window() public {
+        pool.set(1001, 1001, 1_100_000, keccak256("r"));
+        vm.expectRevert(WitnessArt.NotSeeded.selector);
+        art.witness();
+        pool.set(0.1e8 - 1, 6_600_000e8, 1_100_000, keccak256("r")); // plenty of WIT, too little ETH
+        vm.expectRevert(WitnessArt.NotSeeded.selector);
+        art.witness();
+        pool.set(1e8, 2_000_000e8, 1_100_000, keccak256("r")); // the smallest real launch: a 1 ETH close
+        art.witness();
+        assertGt(art.startDay(), 0);
+    }
+
+    /// Finding 2: the constructor refuses a pair without WIT on either side.
+    function test_constructor_rejects_a_pair_without_wit() public {
+        MockArtPool other = new MockArtPool(keccak256("not WIT"));
+        vm.expectRevert(WitnessArt.BadPair.selector);
+        new WitnessArt(address(other), address(wit), PAIR, WIT_ID, artist);
+    }
+
+    /// Finding 3: a day with no new notes paints no ink.
+    function test_quiet_day_has_no_ink() public {
+        pool.set(3.3e8, 6_600_000e8, 1_100_000, keccak256("quiet")); // no notes since deploy
+        art.witness();
+        uint256 a = art.painted(0);
+        assertGt(_lit(a), 0, "a quiet day still lights a little");
+        for (uint256 k; k < 128; k++) assertTrue((a >> (2 * k)) & 3 != 3, "no ink on a quiet day");
+    }
+
+    /// Finding 6: today's plate is still open, so it is not drawn as missed until the day is over.
+    function test_today_is_not_drawn_as_missed() public {
+        pool.set(3.3e8, 6_600_000e8, 1_100_400, keccak256("r"));
+        art.witness();
+        uint256 t = vm.getBlockTimestamp();
+        vm.warp(t + 1 days); // day 2 is today and nobody has witnessed it yet
+        assertFalse(LibString.contains(art.svg(), "stroke-dasharray"), "today drawn as missed");
+        vm.warp(t + 2 days); // day 2 is over, unwitnessed
+        assertTrue(LibString.contains(art.svg(), "stroke-dasharray"), "a missed day is dashed");
     }
 }

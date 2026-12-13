@@ -22,7 +22,10 @@ interface IWitnessArtSupply {
 ///         contract. It holds no funds and has no power over WIT, the sale, the reserve or the pool.
 ///
 ///         HOW IT FILLS. Anyone may call witness() once per UTC day. The call reads four things from the
-///         chain at that moment, so nobody supplies the data and nothing can be faked:
+///         chain at that moment. Nobody types the data in, but the readings are only what the pool shows in
+///         that instant: the day's first caller can trade or wrap in the same transaction and witness the
+///         state they made, paying for those real trades. The piece records the pool as it was witnessed,
+///         not a daily average:
 ///           - WIT inside the pool as private notes (21,000,000 minus the public supply),
 ///           - the WIT/tETH market's two reserves, i.e. the price,
 ///           - how many private notes the pool has ever written (nextLeafIndex),
@@ -65,7 +68,7 @@ contract WitnessArt is ERC721 {
     uint256 public startDay;
     /// @notice The last plate witnessed, plus one (0 = none yet). The network compares against it.
     uint256 public lastPlus1;
-    /// @notice Packed readings per plate (0..89), 0 if that day was never witnessed.
+    /// @notice Packed readings per plate (0..179), 0 if that day was never witnessed.
     mapping(uint256 => uint256) public plate;
     /// @notice The painted plate: 2 bits per cell, cell k at bits 2k..2k+1. 0 nothing, 1 dim, 2 accent, 3 ink.
     mapping(uint256 => uint256) public painted;
@@ -80,12 +83,22 @@ contract WitnessArt is ERC721 {
     error NotSeeded();
     error Frozen();
     error AlreadyWitnessed();
+    error BadPair();
+
+    /// @notice The least market that counts as "seeded" for plate 1, in the pool's 8-decimal units. Plate 1
+    ///     starts a window that can never be moved, so a dust add (1,001 units a side) must not start it.
+    ///     The smallest real launch, a 1 ETH close, seeds 2,000,000 WIT against 1 ETH.
+    uint256 public constant MIN_WIT_RESERVE = 100_000e8; // 100,000 WIT
+    uint256 public constant MIN_ETH_RESERVE = 0.1e8; // 0.1 ETH
 
     constructor(address pool, address wit, bytes32 pair, bytes32 witAssetId, address artist) {
         POOL = IWitnessArtPool(pool);
         WIT = IWitnessArtSupply(wit);
         PAIR = pair;
-        (,, bytes32 b,,,,) = IWitnessArtPool(pool).pools(pair);
+        // The pair must exist and hold WIT on one side, or every reading below would be some other market's
+        // (or zeros, read as "never seeded" for ever). IMD 289986b.
+        (bool init, bytes32 a, bytes32 b,,,,) = IWitnessArtPool(pool).pools(pair);
+        if (!init || (a != witAssetId && b != witAssetId)) revert BadPair();
         WIT_IS_B = b == witAssetId;
         BASELINE = (1 << 255) | (_cap(IWitnessArtPool(pool).nextLeafIndex(), 40) << 128);
         bytes32 seed = keccak256(abi.encode("WITNESS", witAssetId));
@@ -117,7 +130,7 @@ contract WitnessArt is ERC721 {
         (,,, uint256 rA, uint256 rB,,) = POOL.pools(PAIR);
         (uint256 rWit, uint256 rEth) = WIT_IS_B ? (rB, rA) : (rA, rB);
         if (startDay == 0) {
-            if (rWit == 0) revert NotSeeded();
+            if (rWit < MIN_WIT_RESERVE || rEth < MIN_ETH_RESERVE) revert NotSeeded();
             startDay = today;
         }
         if (today >= startDay + DAYS) revert Frozen();
@@ -242,7 +255,9 @@ contract WitnessArt is ERC721 {
             }
         }
 
-        // Rank by a 32-bin histogram: the busier the day, the larger the lit share (2% to 10%).
+        // Rank by a 32-bin histogram: the busier the day, the larger the TARGET lit share (2% to 10%). The cut
+        // falls on a whole bin, so cells that share the boundary bin all light: a plate can light more than
+        // its target (up to ~20% when values bunch). That spread is part of the approved look.
         uint256 lit = (2e16 + uint256((z2 + WAD) * 4e16 / WAD)) * CELLS / 1e18;
         uint256 inkN = lit / 3;
         uint256[32] memory hist;
@@ -253,7 +268,7 @@ contract WitnessArt is ERC721 {
         uint256 cutInk = 32;
         for (uint256 bin = 32; bin > 0; bin--) {
             acc += hist[bin - 1];
-            if (cutInk == 32 && acc >= inkN) cutInk = bin - 1;
+            if (cutInk == 32 && inkN != 0 && acc >= inkN) cutInk = bin - 1; // a quiet day has no ink
             if (acc >= lit) {
                 cutLit = bin - 1;
                 break;
@@ -364,6 +379,8 @@ contract WitnessArt is ERC721 {
             uint256 e = block.timestamp / 1 days - startDay + 1;
             elapsed = e > DAYS ? DAYS : e;
         }
+        // Days that are over. Until the freeze, today (elapsed - 1) is still open and can be witnessed.
+        uint256 over = frozen() ? elapsed : elapsed == 0 ? 0 : elapsed - 1;
 
         p = _streaks(p, art, info, 3, '" fill="#FAFAF7" fill-opacity=".14"/>');
         p = _streaks(p, art, info, 2, '" fill="#D8461E" fill-opacity=".22"/>');
@@ -371,7 +388,7 @@ contract WitnessArt is ERC721 {
         for (uint256 d; d < DAYS; d++) {
             uint256 oy = TOP + d * GAP;
             // Outlines only where they say something: every tenth day, the last day, and missed days (dashed).
-            bool missed = d < elapsed && info[d] == 0;
+            bool missed = d < over && info[d] == 0;
             if (missed || d % 10 == 0 || d == DAYS - 1) {
                 p = _w(p, "<path d=\"M", 10);
                 p = _u(p, OX);
@@ -380,7 +397,7 @@ contract WitnessArt is ERC721 {
                 p = _w(p, "l384 112-320 88-384-112z\" fill=", 31);
                 p = _w(p, "\"none\" stroke=\"#FAFAF7\" stroke-o", 32);
                 if (missed) { p = _w(p, "pacity=\".28\" stroke-dasharray=\"", 31); p = _w(p, "3 5\"/>", 6); }
-                else if (d >= elapsed) p = _w(p, "pacity=\".05\"/>", 14);
+                else if (info[d] == 0) p = _w(p, "pacity=\".05\"/>", 14); // today, still open, or the future
                 else p = _w(p, "pacity=\".14\"/>", 14);
             }
             if (info[d] == 0) continue;

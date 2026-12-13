@@ -7,6 +7,10 @@ import {WitnessReserve} from "../src/WitnessReserve.sol";
 
 /// Minimal 18-dec ERC20 stand-in for WIT (the real token's transfer semantics are the plain OZ-style bool).
 contract MockWit {
+    /// The WIT token's MINTER is the pool; this mock stands in for both, never retired unless told.
+    address public successor;
+    function MINTER() external view returns (address) { return address(this); }
+    function retire(address s) external { successor = s; }
     string public name = "Witness";
     string public symbol = "WIT";
     uint8 public constant decimals = 18;
@@ -780,14 +784,19 @@ contract WitnessSaleTest is Test {
     /// AmountNotAligned. The seeding views must round down rather than hand over an unusable number.
     function test_seeding_numbers_are_aligned_to_the_pool_unit() public {
         _cappedBuyers(4); // 1 ETH
-        vm.deal(alice, 1 wei);
+        // A 1-wei buy used to leave `raised` unaligned. buy() now refuses anything under one unit and rounds
+        // the rest down (IMD 289986b finding 9), so an odd buy can no longer misalign it at all.
+        vm.deal(alice, 1e10 + 1);
         vm.prank(alice);
+        vm.expectRevert(WitnessSale.ZeroValue.selector);
         sale.buy{value: 1 wei}();
+        vm.prank(alice);
+        sale.buy{value: 1e10 + 1}();
         vm.warp(vm.getBlockTimestamp() + CLOCK + 1);
-        assertEq(sale.raised(), 1 ether + 1, "raised is deliberately unaligned");
+        assertEq(sale.raised(), 1 ether + 1e10, "the odd wei was handed back");
         assertEq(sale.poolPairing() % sale.POOL_UNIT(), 0, "pairing must be wrappable");
         assertEq(sale.pairingEth() % sale.POOL_UNIT(), 0, "the ETH half must be wrappable too");
-        assertEq(sale.poolPairing(), 2_000_000 ether, "exactly the pool rate against the aligned ETH half");
+        assertEq(sale.poolPairing(), 2_000_000 ether + 1e10 * 2_000_000, "exactly the pool rate against the aligned ETH half");
         assertEq(
             (sale.poolPairing() * 1 ether) / sale.pairingEth(),
             sale.POOL_RATE_PER_ETH(),
@@ -858,9 +867,53 @@ contract WitnessSaleTest is Test {
         assertEq(sale.witOwed(alice), 0, "a failed raise owes nobody any WIT");
     }
 
+    // ───────────── IMD 289986b ─────────────
+
+    /// Finding 10: once WIT's pool generation is retired, no new money can enter, so no buy can cross the
+    /// milestone into a pool that can no longer be seeded as published.
+    function test_buy_refused_once_the_pool_is_retired() public {
+        assertEq(sale.POOL(), address(wit), "the sale reads the pool from Witness.MINTER");
+        vm.prank(alice);
+        sale.buy{value: 0.1 ether}();
+        wit.retire(address(0xBEEF));
+        vm.prank(bob);
+        vm.expectRevert(WitnessSale.PoolRetired.selector);
+        sale.buy{value: 0.25 ether}();
+        assertEq(sale.raised(), 0.1 ether);
+    }
+
+    /// Finding 9: a buy is rounded down to whole pool units and the rest handed back, so every claim wraps
+    /// with no remainder and `raised` stays aligned.
+    function test_odd_wei_buy_is_rounded_to_pool_units() public {
+        uint256 odd = 0.1 ether + 12_345;
+        uint256 before = alice.balance;
+        vm.prank(alice);
+        sale.buy{value: odd}();
+        assertEq(sale.contributed(alice), 0.1 ether, "rounded down to a whole unit");
+        assertEq(alice.balance, before - 0.1 ether, "the odd wei came back");
+        assertEq(sale.raised() % sale.POOL_UNIT(), 0);
+        assertEq(sale.witOwed(alice) % sale.POOL_UNIT(), 0, "the claim wraps with no remainder");
+        vm.prank(bob);
+        vm.expectRevert(WitnessSale.ZeroValue.selector);
+        sale.buy{value: 1e10 - 1}(); // less than one unit
+    }
+
+    function testFuzz_every_buy_stays_aligned(uint256 v) public {
+        v = bound(v, 1e10, 0.25 ether);
+        vm.prank(alice);
+        sale.buy{value: v}();
+        assertEq(sale.contributed(alice), v - (v % 1e10));
+        assertEq(sale.witOwed(alice) % 1e10, 0);
+    }
+
+    function test_constructor_rejects_caps_off_the_pool_unit() public {
+        vm.expectRevert(WitnessSale.BadConfig.selector);
+        new WitnessSale(address(wit), artist, WIT_PER_ETH, SOFT, HARD + 1, CLOCK, FAIL_AFTER, 0, RESERVE_LOCK, GRACE, POOL_RATE);
+        vm.expectRevert(WitnessSale.BadConfig.selector);
+        new WitnessSale(address(wit), artist, WIT_PER_ETH, SOFT, HARD, CLOCK, FAIL_AFTER, WALLET_CAP + 1, RESERVE_LOCK, GRACE, POOL_RATE);
+    }
 }
 
-/// @dev One actor, many addresses. Proves PER_WALLET_CAP is per address rather than per person.
 contract Sybil {
     WitnessSale immutable SALE;
 
@@ -881,4 +934,5 @@ contract Child {
     }
 
     receive() external payable {}
+
 }

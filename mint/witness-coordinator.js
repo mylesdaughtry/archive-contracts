@@ -1,0 +1,402 @@
+// The WIT batch coordinator: gathers a round of buyers (or sellers) into ONE OP_SWAP at one price, so a round shares one
+// relay settle and one relay fee (contracts/WITNESS-SPEC.md §17.9). It never holds a key that can spend. Each order is
+// signed in the buyer's own browser (witness-trade.js signOrder) and the coordinator only checks, assembles and submits
+// public pieces.
+//
+// A round, one direction only (buys and sells are separate rounds):
+//   join     buyers send a ticket (a proof they hold the note and its key, for this round, and the block that inserted
+//            it, which is checked) and get a private token. The round prices when it is full (maxOrders) or when joinMs
+//            has passed with at least minOrders tickets. With fewer it waits (re-reading the fee each time); a buyer can
+//            leave at any time and swap alone.
+//   pricing  (brief, nothing joins or leaves) the pool is read, the notes' tree paths built, the deadline (rounded to 10
+//            minutes) and the price for the round's total set.
+//   sign     each buyer (by token) sees the round plus their own amount, never another order, checks it and signs.
+//            A buyer may decline (no strike, but not back into this round); the rest re-price at once. If the pool
+//            moves, the round re-prices at once (no strikes). When every order is in, or signMs runs out, anyone who did
+//            not sign is dropped with a strike and the rest re-price (a new pass: everyone signs again).
+//   send     (nothing joins or leaves) no note may be spent and the pool must not have moved; the swap is assembled,
+//            checked the way the settle program checks it, and handed to the relay to prove and send. A relay error does
+//            not mean nothing landed: the notes are looked up, and a batch that landed is recorded as settled.
+//   done     the transaction hash is kept for every buyer in the round's history; the next round opens.
+// Passes are numbered for the life of a round (never reused), so a buyer's page never mistakes a new pass for one it
+// signed. A send that fails re-prices while passes remain (maxPasses per try), else the round goes back to join with
+// the same tickets. Every order carries the round's deadline, so a signed order the coordinator did not use stops
+// being valid within the hour.
+//
+// Bans: strikes are kept per note key (owner) and per source address (the server's client address). Not signing is a
+// strike on both; declining is free once per network per round, then a strike on the network. A note key is per
+// note, so a key ban does not bind a wallet: the per-source cap and ban, and the need for a real note in the tree
+// (a deposit and its relay tip) for every ticket, are what make griefing cost something. That is a design limit.
+// A note that declined can't rejoin the same round (the round id stays the same through re-pricing; passes don't).
+//
+// The fee: fixed per order for a round, from Tacit's quote for a batch of minOrders (so a dropout never changes it and a
+// round of minOrders or more covers the relay's floor), re-read whenever the round goes back to taking orders. Checked on
+// the buyer's side against the 10% cap.
+
+import { feeLadderUp } from './witness-trade.js';
+
+const lc = (h) => String(h).toLowerCase();
+const rid = (rand) => '0x' + Array.from(rand(32), (b) => b.toString(16).padStart(2, '0')).join('');
+const defaultRand = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n));
+const MAP_CAP = 10_000;
+const capMap = (m) => { while (m.size > MAP_CAP) m.delete(m.keys().next().value); };
+const BUSY = 'the round is being priced or sent; try again in a moment';
+
+export function makeCoordinator({
+  trade, records, chain, side = 'buy',
+  minOrders = 4, maxOrders = 32, joinMs = 120_000, signMs = 45_000, maxPasses = 3,
+  deadlineSecs = 1200, bufferBps = 5000, maxFeeBps = 1000, strikesToBan = 2, sourceStrikesToBan = 4,
+  maxTicketsPerOwner = 4, maxTicketsPerSource = 4, freeDeclinesPerSource = 1, maxLookbackBlocks = 50_400, strikeTtlMs = 24 * 3600_000,
+  priceBackoffMs = 30_000, maxPriceFailures = 3,
+  settleOpts = {}, now = () => Date.now(), rand = defaultRand, log = () => {},
+} = {}) {
+  if (!['buy', 'sell'].includes(side)) throw new Error('coordinator: side is buy or sell');
+  if (!(minOrders >= 1 && maxOrders >= minOrders && maxOrders <= 48)) throw new Error('coordinator: 1 <= minOrders <= maxOrders <= 48');
+  const strikes = new Map(); // 'owner:<key>' or 'source:<addr>' → { n, at }: strikes lapse strikeTtlMs after the last one
+  const gone = new Map(); // token → why it left the round (left, declined, dropped, spent, fee rose)
+  let round = null, busy = false, history = [];
+
+  const chainNow = async () => Number(BigInt((await chain.call('eth_getBlockByNumber', ['latest', false])).timestamp));
+  const headBlock = async () => Number(BigInt(await chain.call('eth_blockNumber', [])));
+  const strikeKey = (kind, v) => `${kind}:${lc(v)}`;
+  function strike(t, why) {
+    t.struck = [...(t.struck || []), ...[strikeKey('owner', t.owner), ...(t.source ? [strikeKey('source', t.source)] : [])]];
+    for (const k of [strikeKey('owner', t.owner), ...(t.source ? [strikeKey('source', t.source)] : [])]) addStrike(k);
+    capMap(strikes);
+    log(`strike for ${t.owner.slice(0, 10)}${t.source ? ' (' + t.source + ')' : ''}: ${why}`);
+  }
+  // a strike count that lapses: a network address changes hands, and a ban must not outlive the abuse
+  const strikeCount = (k) => { const v = strikes.get(k); if (v == null) return 0; if (typeof v === 'number') return v; if (now() - v.at > strikeTtlMs) { strikes.delete(k); return 0; } return v.n; };
+  function addStrike(k) { strikes.set(k, { n: strikeCount(k) + 1, at: now() }); capMap(strikes); }
+  // a strike given in error (the order it was for turned out to have settled) is taken back
+  function unstrike(t) {
+    for (const k of t.struck || []) { const n = strikeCount(k); if (n <= 1) strikes.delete(k); else strikes.set(k, { n: n - 1, at: strikes.get(k).at }); }
+    t.struck = [];
+  }
+  // tickets with an order in a send that has not been resolved yet: never dropped (that order may still land)
+  const pending = (t) => round.attempts.some((a) => !a.done && a.nullifiers.has(lc(t.nullifier)));
+  const banned = (owner, source) => strikeCount(strikeKey('owner', owner)) >= strikesToBan
+    || (source ? strikeCount(strikeKey('source', source)) >= sourceStrikesToBan : false);
+  const out = (t, why) => { gone.set(t.token, why); capMap(gone); round.tickets.delete(lc(t.leaf)); };
+  const tickets = () => [...round.tickets.values()];
+
+  /// The fee each order pays this round (pool units of the input asset), from Tacit's live quote for a batch of minOrders.
+  async function roundFee() {
+    const q = await trade.quoteRelayFees({ orders: minOrders, side, bufferBps });
+    return BigInt(q.orderFee);
+  }
+  /// Re-read the fee (on failure keep the old one). Tickets the new fee puts over the cap leave, with no strike.
+  async function refreshFee() {
+    let fee;
+    try { fee = await roundFee(); } catch (e) { log(`fee re-read failed, keeping ${round.fee}: ${e.message}`); return; }
+    if (!round || fee === round.fee) return;
+    log(`fee ${round.fee} → ${fee}`);
+    round.fee = fee;
+    for (const t of tickets()) if (!pending(t) && (t.amountIn <= fee || fee * 10000n > t.amountIn * BigInt(maxFeeBps))) out(t, 'the relay fee rose past 10% of this note');
+  }
+
+  async function open() {
+    const fee = await roundFee();
+    round = { id: rid(rand), side, fee, phase: 'join', openedAt: now(), closesAt: now() + joinMs, tickets: new Map(), pass: 0, tries: 0,
+      snapshot: null, signed: new Map(), witness: null, attempts: [], byNu: new Map(), declined: new Set(), declinesBy: new Map(), needsReprice: false, result: null };
+    log(`round ${round.id.slice(0, 10)} open: ${side}, fee ${fee} per order`);
+    return publicView();
+  }
+
+  /// A buyer joins with a ticket (trade.orderTicket). `source`: the client's address (the server passes it). Returns
+  /// { roundId, token }: keep the token, it is how this buyer sees the priced round and sends the signed order.
+  async function join(ticket, { source = null } = {}) {
+    if (!round) throw new Error('join: no round is open yet; try again in a moment');
+    if (round.phase !== 'join') throw new Error(round.phase === 'sign' ? 'join: the round is not taking orders right now; try the next one' : `join: ${BUSY}`);
+    const r = round;
+    const t = trade.checkTicket(ticket, { roundId: r.id, side });
+    if (banned(t.owner, source)) throw new Error('join: this key or network left rounds without signing too often, so it is not taken');
+    if (r.declined.has(lc(t.leaf))) throw new Error('join: this note declined this round\'s price; join the next round');
+    if (t.amountIn <= r.fee) throw new Error('join: the note is not larger than the round\'s fee');
+    if (r.fee * 10000n > t.amountIn * BigInt(maxFeeBps)) throw new Error(`join: the round's fee is more than ${maxFeeBps / 100}% of this note; swap it alone instead`);
+    // the note must really be in the tree, in the block the ticket names, and not too old to rebuild a path for
+    const head = await headBlock();
+    if (t.block > head) throw new Error('join: that block is in the future');
+    if (t.block < head - maxLookbackBlocks) throw new Error('join: the note is older than this coordinator reads back; move it to a fresh note first (a merge to yourself)');
+    const ins = await records.inserts(chain, 'note', t.block, t.block);
+    if (!ins.some((x) => x.leaves.some((l) => lc(l) === lc(t.leaf)))) throw new Error('join: the note is not in the block the ticket names');
+    if (await records.spent(t.nullifier).catch(() => false)) throw new Error('join: that note is already spent');
+    // every limit is checked after the last read, with nothing awaited before the ticket goes in (joins run concurrently)
+    if (round !== r || r.phase !== 'join') throw new Error(`join: ${BUSY}`);
+    if (r.tickets.size >= maxOrders) throw new Error('join: the round is full; try the next one');
+    if (r.tickets.has(lc(t.leaf))) throw new Error('join: this note is already in the round');
+    if (banned(t.owner, source)) throw new Error('join: this key or network left rounds without signing too often, so it is not taken');
+    if (r.declined.has(lc(t.leaf))) throw new Error('join: this note declined this round\'s price; join the next round');
+    if (t.amountIn <= r.fee || r.fee * 10000n > t.amountIn * BigInt(maxFeeBps)) throw new Error(`join: the round's fee is more than ${maxFeeBps / 100}% of this note; swap it alone instead`);
+    if (tickets().filter((x) => lc(x.owner) === lc(t.owner)).length >= maxTicketsPerOwner) throw new Error('join: too many notes from one key in this round');
+    if (source && tickets().filter((x) => x.source === source).length >= maxTicketsPerSource) throw new Error('join: too many notes from one network in this round');
+    const token = rid(rand);
+    const tk = { ...t, token, source };
+    r.tickets.set(lc(t.leaf), tk); r.byNu.set(lc(t.nullifier), tk);
+    log(`join ${t.leaf.slice(0, 10)} (${t.amountIn}), ${r.tickets.size} in the round`);
+    return { roundId: r.id, token };
+  }
+  const byToken = (token) => (round && tickets().find((t) => t.token === token)) || null;
+
+  /// A buyer leaves. Before pricing: simply out. While signing: a decline (the price is past their minimum, or they
+  /// changed their mind): no strike, the rest re-price at once, and the note can't come back into this round. Not while
+  /// the round is being priced or sent.
+  function leave(token) {
+    const t = byToken(token);
+    if (!t) return { left: false };
+    // mid-pricing or mid-send: queued, and applied (no strike) as soon as that step ends. A send already handed to the
+    // relay can still land; then the order settled and the leave is moot.
+    if (round.phase === 'pricing' || round.phase === 'send') { t.leaving = true; return { left: true, queued: true }; }
+    if (round.phase === 'sign') {
+      round.declined.add(lc(t.leaf)); round.needsReprice = true; out(t, 'declined');
+      // a decline is free once per network per round; past that each one is a strike on the network (not the key):
+      // leaving one note per pass would otherwise stall a round for nothing
+      if (t.source) {
+        const n = (round.declinesBy.get(t.source) || 0) + 1;
+        round.declinesBy.set(t.source, n);
+        if (n > freeDeclinesPerSource) { addStrike(strikeKey('source', t.source)); log(`strike for ${t.source}: declined ${n} times this round`); }
+      }
+    }
+    else out(t, 'left');
+    return { left: true };
+  }
+
+  /// Leaves that came in while the round was being priced or sent: out now, with no strike. In 'sign' the rest
+  /// re-price without them.
+  function applyQueuedLeaves() {
+    const ts = tickets().filter((t) => t.leaving);
+    for (const t of ts) { if (round.phase === 'sign') { round.declined.add(lc(t.leaf)); round.needsReprice = true; } out(t, 'left'); }
+    return ts.length;
+  }
+
+  /// Price the round: read the pool, build every note's path, set the deadline and the price for the total. Nothing
+  /// joins or leaves meanwhile (phase 'pricing').
+  async function price() {
+    round.phase = 'pricing';
+    try {
+      const r = await trade.readPool();
+      if (!r || !(r.reserveA > 0n && r.reserveB > 0n)) throw new Error('price: the pool has no liquidity');
+      const ts = tickets();
+      const head = await headBlock();
+      let w;
+      try { w = await records.witnessFrom(chain, 'note', Math.min(...ts.map((t) => t.block)), head, ts.map((t) => t.leaf)); }
+      catch (e) { throw Object.assign(e, { scan: true }); } // the long read back to the oldest note
+      if (w.missing) {
+        for (const m of w.missing) { const t = round.tickets.get(lc(m)); if (t) out(t, 'not in the tree'); }
+        round.phase = 'join';
+        applyQueuedLeaves();
+        return false;
+      }
+      const total = ts.reduce((s, t) => s + t.amountIn - round.fee, 0n);
+      const p = trade.batchPrice(side, total, r.reserveA, r.reserveB);
+      // rounded to 10 minutes, and never past 28 minutes out: a page checks it is within 30 by its own clock, which
+      // may run a block or two behind this one
+      const tc = await chainNow();
+      let dl = Math.ceil((tc + deadlineSecs) / 600) * 600;
+      if (dl > tc + 1680) dl -= 600;
+      const deadline = BigInt(dl);
+      round.pass += 1; round.tries += 1;
+      round.witness = { root: w.root, path: w.path };
+      round.snapshot = { id: round.id, pass: round.pass, side, poolId: trade.poolId, reserveA: r.reserveA, reserveB: r.reserveB,
+        priceNum: p.priceNum, priceDen: p.priceDen, total, count: ts.length, fee: round.fee, deadline };
+      round.signed = new Map();
+      round.needsReprice = false;
+      round.phase = 'sign';
+      round.signBy = now() + signMs;
+      applyQueuedLeaves();
+      log(`round ${round.id.slice(0, 10)} pass ${round.pass}: ${ts.length} orders, total ${total}, price ${p.priceNum}/${p.priceDen}`);
+      return true;
+    } catch (e) { if (round.phase === 'pricing') round.phase = 'join'; applyQueuedLeaves(); throw e; }
+  }
+
+  /// What one buyer sees: the round, priced, with their own amount (and nothing of anyone else's), or the result.
+  function orderView(token) {
+    const past = history.find((h) => h.tokens.includes(token));
+    if (past) return { phase: 'done', roundId: past.id, included: true, result: past.result };
+    const t = byToken(token);
+    if (!t) return gone.has(token) ? { phase: 'out', why: gone.get(token) } : { phase: 'unknown' };
+    const base = { roundId: round.id, phase: round.phase, fee: round.fee, count: round.tickets.size, closesAt: round.closesAt };
+    if ((round.phase === 'sign' || round.phase === 'send') && round.snapshot) {
+      return { ...base, signed: round.signed.has(lc(t.leaf)), signBy: round.signBy, round: { ...round.snapshot, amountIn: t.amountIn } };
+    }
+    return base;
+  }
+
+  /// A buyer's signed order for the current pass.
+  function sign(token, order) {
+    const t = byToken(token);
+    if (!t) throw new Error('sign: unknown order (it may have been dropped)');
+    if (round.phase !== 'sign' || round.needsReprice) throw new Error('sign: the round is not waiting for signatures');
+    if (Number(order?.pass) !== round.pass || lc(order?.roundId) !== lc(round.id)) throw new Error('sign: signed for another pass; sign the current one');
+    const it = trade.checkSignedOrder(order, { round: round.snapshot, ticket: t });
+    round.signed.set(lc(t.leaf), it);
+    return { accepted: true, waitingFor: tickets().filter((x) => !round.signed.has(lc(x.leaf))).length };
+  }
+
+  /// The transaction that settled one of our earlier sends (its notes are spent): the block that spent the first note,
+  /// and the insert in that block carrying the send's output notes.
+  async function attemptTx(a) {
+    try {
+      const head = await headBlock();
+      const b = await records.spentAt(chain, [...a.nullifiers][0], a.fromBlock, head);
+      if (b == null) return null;
+      const ins = await records.inserts(chain, 'note', b, b);
+      const hit = ins.find((x) => x.leaves.some((l) => a.outLeaves.has(lc(l))));
+      return hit ? hit.tx : null;
+    } catch (e) { log(`could not find the settle transaction: ${e.message}`); return null; }
+  }
+  /// Record the tickets of a send that landed as settled (in history, so their pages find the result), and take them
+  /// out of the round.
+  function landed(a, txHash, why) {
+    // every order in that send, including any dropped from the round since (it settled after all: no strike)
+    const ts = [...a.nullifiers].map((nu) => round.byNu.get(nu)).filter(Boolean);
+    a.done = true;
+    for (const b of round.attempts) if (b !== a && [...b.nullifiers].some((nu) => a.nullifiers.has(nu))) b.done = true; // can't land now
+    history.unshift({ id: round.id, result: { status: 'settled', txHash, count: a.count, pass: a.pass, ...(why ? { note: why } : {}) }, tokens: ts.map((t) => t.token) });
+    history = history.slice(0, 50);
+    for (const t of ts) { round.tickets.delete(lc(t.leaf)); gone.delete(t.token); unstrike(t); }
+    log(`round ${round.id.slice(0, 10)} pass ${a.pass}: ${ts.length} orders settled${txHash ? ' in ' + txHash : ''}${why ? ' (' + why + ')' : ''}`);
+  }
+
+  /// Which of our sends landed, if any: every send whose notes are all spent, credited to the one whose output notes are
+  /// in the spending block (sends overlap: an earlier pass can land after a later one was sent).
+  async function resolveLanded() {
+    let fallback = null;
+    for (const a of [...round.attempts].reverse()) {
+      if (a.done) continue;
+      let all = true;
+      for (const nu of a.nullifiers) if (!(await records.spent(nu).catch(() => false))) { all = false; break; }
+      if (!all) continue;
+      const tx = await attemptTx(a);
+      if (tx) return { a, tx };
+      fallback ??= { a, tx: null };
+    }
+    return fallback;
+  }
+
+  /// Send the signed pass. The phase is 'send' from the first line, so nothing joins, leaves or signs meanwhile.
+  async function send() {
+    round.phase = 'send';
+    const snap = round.snapshot;
+    const ts = tickets();
+    const orders = ts.map((t) => round.signed.get(lc(t.leaf)));
+    // a spent note fails the whole batch. Spent by one of our own earlier sends (the relay answered with an error but
+    // the batch landed): those orders are settled. Spent anywhere else: dropped with a strike.
+    const spent = [];
+    for (const t of ts) if (await records.spent(t.nullifier)) spent.push(t);
+    if (spent.length) {
+      // an earlier send of ours landed only if EVERY note in it is spent (one buyer can spend only their own note,
+      // so one spent note proves nothing: that is the griefer's move, and it gets the strike below)
+      const hit = await resolveLanded();
+      if (hit) landed(hit.a, hit.tx, 'found on chain after the relay answered with an error');
+      for (const t of spent) if (round.tickets.has(lc(t.leaf))) { strike(t, 'note spent elsewhere mid-round'); out(t, 'spent'); }
+      return round.tickets.size ? 'reprice' : 'done';
+    }
+    const live = await trade.readPool();
+    if (!live || live.reserveA !== snap.reserveA || live.reserveB !== snap.reserveB) { log('the pool moved after pricing'); return 'reprice'; }
+    const tNow = BigInt(await chainNow());
+    if (tNow + 120n >= snap.deadline) { log('too close to the deadline'); return 'reprice'; }
+    let job;
+    try { job = trade.assembleSwap({ round: snap, orders, root: round.witness.root, pathOf: (leaf) => round.witness.path(leaf) }); }
+    catch (e) { log(`assembly failed: ${e.message}`); round.lastError = String(e.message || e); return 'reprice'; }
+    const attempt = { pass: snap.pass, count: orders.length, fromBlock: await headBlock(),
+      nullifiers: new Set(orders.map((o) => lc(o.nullifier))), outLeaves: new Set(job.leaves.map(lc)) };
+    round.attempts.push(attempt);
+    log(`sending ${orders.length} orders to the relay`);
+    try {
+      // wait no longer than the orders stay valid
+      const st = await trade.settleBatch(job, { timeoutMs: Math.max(60_000, Number(snap.deadline - tNow - 60n) * 1000), ...settleOpts });
+      if (!st || st.status !== 'settled' || !st.txHash) throw new Error(`relay: ${st?.status || 'no answer'}${st?.error ? ': ' + st.error : ''}`);
+      landed(attempt, st.txHash, null);
+      round.result = { status: 'settled', txHash: st.txHash };
+      return 'done';
+    } catch (e) {
+      log(`send failed: ${e.message}`);
+      round.lastError = String(e.message || e);
+      // the batch may have landed all the same (a wait that timed out, a status read that failed)
+      const hit = await resolveLanded();
+      if (hit) { landed(hit.a, hit.tx, 'found on chain after the relay answered with an error'); return round.tickets.size ? 'reprice' : 'done'; }
+      return 'reprice';
+    }
+  }
+
+  /// Move the round along. Call every second or two (the server does).
+  async function tick() {
+    if (busy) return publicView();
+    busy = true;
+    try {
+      if (!round || !['join', 'sign'].includes(round.phase)) {
+        if (round && !['pricing', 'send'].includes(round.phase)) round = null;
+        if (!round) await open();
+        return publicView();
+      }
+      if (round.phase === 'join') {
+        const n = round.tickets.size;
+        if (round.priceAfter && now() < round.priceAfter) return publicView(); // a pricing read failed: wait before trying again
+        if (n >= maxOrders || (now() >= round.closesAt && n >= minOrders)) {
+          try { await price(); round.priceFails = 0; round.priceAfter = 0; }
+          catch (e) {
+            // a read failed (often a long scan back to an old note): back off, and after a few failures drop the note
+            // furthest back, with no strike, so one old ticket can't hold the round or burn reads every tick
+            round.priceAfter = now() + priceBackoffMs;
+            if (e.scan) round.priceFails = (round.priceFails || 0) + 1; // a pool read that fails says nothing about the notes
+            log(`pricing failed${e.scan ? ` (${round.priceFails})` : ''}: ${e.message}`);
+            const droppable = tickets().filter((t) => !pending(t));
+            if (round.priceFails >= maxPriceFailures && droppable.length) {
+              const oldest = droppable.reduce((a, b) => (b.block < a.block ? b : a));
+              out(oldest, 'the coordinator could not read back to this note; move it to a fresh note first (a merge to yourself)');
+              round.priceFails = 0;
+            }
+          }
+        }
+        else if (now() >= round.closesAt) { round.closesAt = now() + joinMs; await refreshFee(); } // not enough yet: keep waiting
+        return publicView();
+      }
+      // sign
+      if (round.needsReprice) { await reprice(); return publicView(); }
+      // the pool moved since pricing: buyers' pages refuse to sign a stale round, so re-price now (no strikes)
+      const live = await trade.readPool();
+      if (round.phase !== 'sign') return publicView();
+      if (round.needsReprice) { await reprice(); return publicView(); }
+      if (!live || live.reserveA !== round.snapshot.reserveA || live.reserveB !== round.snapshot.reserveB) { log('the pool moved while signing'); await reprice(); return publicView(); }
+      const ts = tickets();
+      const all = ts.every((t) => round.signed.has(lc(t.leaf)));
+      if (!all && now() < round.signBy) return publicView();
+      const missing = ts.filter((t) => !round.signed.has(lc(t.leaf)));
+      for (const t of missing) { strike(t, 'did not sign'); out(t, 'dropped: did not sign in time'); }
+      if (missing.length || !ts.length) { await reprice(); return publicView(); }
+      let r;
+      try { r = await send(); } catch (e) { log(`send stopped: ${e.message}`); round.lastError = String(e.message || e); r = 'reprice'; } // (a read failed before or after the relay)
+      if (r !== 'done') { round.phase = 'join'; applyQueuedLeaves(); } // whoever asked to leave mid-send and did not settle
+      if (r === 'done') {
+        log(`round ${round.id.slice(0, 10)} done`);
+        // (none left, unless an earlier send landed late with fewer orders: those pages are told to join the next round)
+        for (const t of tickets()) out(t, 'the round settled without this order; join the next round');
+        round = null;
+        try { await open(); } catch (e) { log(`opening the next round failed (retried next tick): ${e.message}`); }
+      } else await reprice();
+      return publicView();
+    } finally { busy = false; }
+  }
+  async function reprice() {
+    round.snapshot = null; round.signed = new Map(); round.witness = null; round.needsReprice = false;
+    round.phase = 'join';
+    if (round.tickets.size >= minOrders && round.tries < maxPasses) return price();
+    round.tries = 0; round.closesAt = now() + joinMs;
+    log(`round ${round.id.slice(0, 10)} back to taking orders (${round.tickets.size} kept)`);
+    await refreshFee();
+    return false;
+  }
+
+  /// What anyone can see: the round's state and size, never an order.
+  function publicView() {
+    if (!round) return { phase: 'closed', last: history[0] ? { roundId: history[0].id, ...history[0].result } : null };
+    return { roundId: round.id, side, phase: round.phase, fee: round.fee, count: round.tickets.size, minOrders, maxOrders,
+      closesAt: round.closesAt, pass: round.pass, ...(round.phase === 'sign' ? { signBy: round.signBy } : {}),
+      last: history[0] ? { roundId: history[0].id, ...history[0].result } : null };
+  }
+
+  return { open, join, leave, sign, tick, orderView, publicView, _state: () => round, _strikes: strikes, _strikeCount: strikeCount, _history: () => history };
+}
+
+export { feeLadderUp };

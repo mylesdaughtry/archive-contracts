@@ -8,6 +8,16 @@ interface IERC20Min {
     function balanceOf(address who) external view returns (uint256);
 }
 
+/// @dev Witness.MINTER is immutable and is the ConfidentialPool WIT is registered in.
+interface IWitnessMinterRef {
+    function MINTER() external view returns (address);
+}
+
+/// @dev A ConfidentialPool generation is retired once it names a successor.
+interface IPoolGeneration {
+    function successor() external view returns (address);
+}
+
 /// @title  WitnessSale — the backer sale that bootstraps WIT's launch liquidity.
 ///
 /// @notice WHY THIS EXISTS. WIT trades on a confidential constant-product pool, and on a constant-product
@@ -174,10 +184,15 @@ contract WitnessSale {
     ///         pool is seeded with; recovers the WIT after a failure.
     address public immutable ARTIST;
     /// @notice The pool's unit scale. Amounts handed to the ConfidentialPool must be whole multiples of it.
-    /// @dev _amountToValue reverts AmountNotAligned otherwise, and buy() accepts any wei, so a single
-    ///      odd-valued buy can leave `raised` unaligned. The seeding views round down to this.
-    ///      IMD f5f3b90a finding 5.
+    /// @dev _amountToValue reverts AmountNotAligned otherwise. buy() now rounds every contribution down to
+    ///      this (IMD 289986b finding 9), so `raised` stays aligned; the seeding views still round down as a
+    ///      second guard. IMD f5f3b90a finding 5.
     uint256 public constant POOL_UNIT = 1e10;
+
+    /// @notice The pool WIT is registered in, read from Witness.MINTER at deploy. buy() refuses new money once
+    ///         this generation is retired, so no buy can cross the milestone into a pool that can no longer
+    ///         be seeded as published. IMD 289986b finding 10.
+    address public immutable POOL;
 
     /// @notice The longest a backer can be made to wait for claims. See the constructor.
     uint256 public constant MAX_CLAIM_GRACE = 14 days;
@@ -278,6 +293,7 @@ contract WitnessSale {
     error NotWithdrawn();
     error NothingToClaim();
     error TransferFailed();
+    error PoolRetired();
 
     modifier noReentry() {
         if (_lock == 1) revert Reentrancy();
@@ -333,6 +349,14 @@ contract WitnessSale {
         if (witPerEth == 0 || softCap == 0) revert BadConfig();
         if (hardCap < softCap) revert BadConfig();
         if (clock == 0 || failAfter == 0) revert BadConfig();
+        // buy() rounds every contribution down to POOL_UNIT, so the caps must be whole units too or the last
+        // buy could never fill them exactly.
+        if (hardCap % POOL_UNIT != 0 || softCap % POOL_UNIT != 0 || perWalletCap % POOL_UNIT != 0) {
+            revert BadConfig();
+        }
+        address pool = IWitnessMinterRef(wit).MINTER();
+        if (pool == address(0)) revert BadConfig();
+        POOL = pool;
         WIT = IERC20Min(wit);
         ARTIST = artist;
         WIT_PER_ETH = witPerEth;
@@ -507,6 +531,7 @@ contract WitnessSale {
         if (!isOpen()) revert SaleNotOpen();
         if (!funded()) revert Underfunded();
         if (msg.value == 0) revert ZeroValue();
+        if (IPoolGeneration(POOL).successor() != address(0)) revert PoolRetired();
 
         uint256 room = HARD_CAP - raised;
         uint256 take = msg.value > room ? room : msg.value;
@@ -516,6 +541,11 @@ contract WitnessSale {
             if (walletRoom == 0) revert WalletCapExceeded();
             if (take > walletRoom) take = walletRoom;
         }
+        // Whole pool units only (1e10 wei), so every claim (take x a whole-ether rate) is a whole number of
+        // pool units and wraps without a remainder, and `raised` stays aligned. The rest is handed back
+        // below. IMD 289986b finding 9.
+        take -= take % POOL_UNIT;
+        if (take == 0) revert ZeroValue();
 
         raised += take;
         contributed[msg.sender] += take;

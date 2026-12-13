@@ -1,0 +1,20 @@
+These files are Tacit's browser SDK modules, copied unmodified from github.com/z0r0z/tacit at commit
+71237ffffe5baede984e525524b23638e3bd4daf, directory dapp/ (vendor/tacit-deps.min.js from dapp/vendor/).
+No import path needed changing: they import each other by relative path only.
+
+Two files carry later upstream fixes, ported by hand (2026-12-07); every other file is unmodified:
+- wallet-prompts.js: the guard on the wallet is tracked in a shared WeakSet, not a Symbol mark on the wallet object
+  (upstream commit 722b6aed29). MetaMask's window.ethereum is a Proxy, and the mark broke a Proxy invariant so the
+  wallet could not be connected. Upstream's deposit-pause check, added to the same file later, is not included:
+  its module is not part of this set.
+- evm-wallet.js: Brave Wallet is listed when it is not announced (window.braveEthereum, or window.ethereum with
+  isBraveWallet), as on upstream main (commit fcca075dce). This file now matches upstream main exactly.
+
+The set is the import closure of: confidential-defi-actions.js, confidential-cdp.js, confidential-pool.js,
+confidential-relay.js, confidential-recovery.js, confidential-recovery-guard.js, confidential-memo.js,
+identity-message.js, evm-wallet.js, lp-zap.js, prf-wallet.js, bulletproofs.js (25 files), plus
+confidential-otc.js (the private sale) and confidential-bid.js (standing bids), which import nothing, plus
+confidential-stealth.js, confidential-airdrop.js and confidential-transfer.js (gift links; confidential-transfer.js
+imports bulletproofs-plus.js, already in the set): 30 files in all.
+
+../../tacit-lite.js constructs them the way Tacit's own app does (dapp/confidential-pool-ux.js).

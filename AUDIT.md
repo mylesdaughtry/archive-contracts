@@ -19,7 +19,59 @@ The code under review is the latest commit on `main` of
 `AUDIT-SHA256.txt` instead: the SHA-256 of every in-scope file). Tacit is at commit `71237ff`. Dependencies are copied
 into `contracts/lib/` (no submodules), so a plain `git clone` builds and tests.
 
-## This round: the ticket market, after its second review
+## Next round: WITNESS, contracts and trading code
+
+WITNESS (WIT) is a confidential meme token on Tacit's minted-asset rail: `Witness.sol` is a capped ERC-20 whose only
+minter is Tacit's `ConfidentialPool`, and holders receive WIT only as private notes inside that pool. Its market is a
+confidential WIT/cETH pool. The design record is `contracts/WITNESS-SPEC.md` (read its first box: older sections
+describe superseded plans). WITNESS code is on the `witness` branch.
+
+**Deployed and immutable (mainnet, December 10, dormant):** `Witness` `0xFBA0c16c438153bAf330fB080903e8b34F7f84F9`
+and `WitnessCurve` `0x1591280011DE4E03Fd4780e0FBb13cF30F9224bc` (seed release + merkle airdrop). Nothing has been
+released from it. **Not deployed:** `WitnessSale` (the fixed-price backer sale, which deploys its own
+`WitnessReserve` timelock) and `WitnessArt` (an onchain 1-of-1 drawn from 180 days of the pool's public readings).
+
+**The last review** (IMD, December 13, commit `289986b`: 1 medium, 7 low, 2 info) is answered in the commit after it:
+- `WitnessArt`: a dust market can no longer start the 180-day window (minimum reserves, `MIN_WIT_RESERVE` /
+  `MIN_ETH_RESERVE`); the constructor requires an initialised pair with WIT on one side (`BadPair`); a quiet day paints
+  no ink; today is not drawn as a missed day until it is over; the header no longer claims the readings cannot be
+  moved (the day's first caller can trade in the same transaction). The bin cut that can light more than the target
+  share is kept deliberately and documented at the cut.
+- `WitnessSale`: `buy()` reverts `PoolRetired` once WIT's pool (read from `Witness.MINTER` at deploy) names a
+  successor; every buy is rounded down to whole pool units (1e10 wei) with the rest returned, and the caps must be
+  whole units. Retirement is deliberately NOT treated as a failed sale (Tacit has said this pool generation will not
+  be retired; the guard is the backstop).
+- `WitnessCurve` (cannot change): `test/WitnessAirdropTree.t.sol` rebuilds the live `AIRDROP_ROOT` from the committed
+  tree's leaves and checks they sum to exactly `AIRDROP_TOTAL` (3,150,000e8), are non-zero and index-unique, and that
+  every published proof verifies. The tree file itself (`deployments/witness-airdrop-15pct.json`) lists holder wallets
+  and stays out of the repo, so those tests skip on a clean clone.
+- The `DepositExists` front-run on `claimAirdrop` (info) is handled client-side when claiming is wired: the copied
+  deposit funds the claimant's own note.
+
+**In scope:**
+1. `contracts/src/Witness.sol`, `WitnessCurve.sol`, `WitnessSale.sol`, `WitnessReserve.sol`, `WitnessArt.sol`;
+   `contracts/script/DeployWitness.s.sol`, `DeployWitnessSale.s.sol`, `DeployTestLaunch.s.sol`; their tests.
+2. **New this round: the off-chain trading code** in `mint/` (spec §17): `witness-trade.js` (swaps, wraps, the relay
+   fee and tip logic), `witness-coordinator.js` + `coordinator-server.mjs` (the multi-buyer batch coordinator and its
+   HTTP front), `witness-batch-client.js` (the buyer's side of a round, run in the browser), `tacit-lite.js`,
+   `chain.js`, `pool-records.js`, `witness-config.js`, and three test files. The coordinator is built but not hosted,
+   and the page that loads it is not published. Its two internal reviews and the rules it must keep are in spec §17.9.
+
+**What we most want checked in the trading code:** that no buyer's spend key or note secret ever leaves the buyer's
+side; that a signed order cannot be replayed after its deadline or run in another pool; that one buyer cannot make a
+round record someone else's order as settled, or strike an honest buyer; that the fee charged is exactly one fee per
+order per round, bounded by the relay's own quote; and that a relay error can never lose or double-spend a note.
+
+**Out of scope:** the Archive contracts (reviewed in the rounds below); Tacit's pool and SDK. `mint/vendor/` is not
+republished here: `mint/vendor/tacit/NOTICE` and `mint/vendor/tacit-trade/NOTICE` name the upstream commits of
+github.com/z0r0z/tacit to copy `dapp/` from (and the two wallet files carrying small hand-ported upstream fixes).
+
+**Running it:** `cd contracts && forge test` (fork tests need `MAINNET_RPC_URL` with archive access). For the trading
+code, copy Tacit's `dapp/` files into `mint/vendor/` as the NOTICE files say, then
+`cd mint && node --test witness-coordinator.test.mjs witness-fees.test.mjs witness-trade.test.mjs` (53 pass, 1
+skipped: the live-network test, enabled with `WITNESS_LIVE=1`).
+
+## Previous round: the ticket market, after its second review
 
 The fourth outside review (IMD, December 1) was of commit `7fae358`; its fixes are in `1b23edc`, which is what mainnet
 runs. The fifth (IMD, December 2 to 3) was the ticket market's first, of commit `b270a1f`: 2 medium, 3 low and 2 info,

@@ -1,10 +1,34 @@
-# This repository publishes the contracts and the audit brief only.
-# Everything else in this folder (art, mint page, handoff and launch docs) stays local.
+# This repository publishes the contracts, the audit brief, and WITNESS's off-chain trading code.
+# Everything else in this folder (art, the mint page, keeper, X bot, dev scripts, handoff and launch docs) stays local.
 /*
 !/.gitignore
 !/README.md
 !/AUDIT.md
 !/contracts/
+
+# WITNESS trading code (batch coordinator, relay fees, swaps), published for review. Only these files; the rest of
+# mint/ stays private. Tacit's SDK (mint/vendor/) is NOT republished: its NOTICE files pin the upstream commits.
+!/mint/
+/mint/*
+!/mint/witness-coordinator.js
+!/mint/coordinator-server.mjs
+!/mint/witness-batch-client.js
+!/mint/witness-trade.js
+!/mint/tacit-lite.js
+!/mint/chain.js
+!/mint/pool-records.js
+!/mint/witness-config.js
+!/mint/witness-coordinator.test.mjs
+!/mint/witness-fees.test.mjs
+!/mint/witness-trade.test.mjs
+!/mint/vendor/
+/mint/vendor/*
+!/mint/vendor/tacit/
+/mint/vendor/tacit/*
+!/mint/vendor/tacit/NOTICE
+!/mint/vendor/tacit-trade/
+/mint/vendor/tacit-trade/*
+!/mint/vendor/tacit-trade/NOTICE
 
 # Build output and local-only tooling
 /contracts/out/
