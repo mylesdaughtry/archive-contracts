@@ -22,8 +22,8 @@ export const MAINNET = {
   relayBase: 'https://api.tacit.finance',
   // The batch coordinator (coordinator-server.mjs): buyers or sellers swap together in one round, one shared relay
   // settle, each paying the round's relay fee from their note. Empty = off: every swap is sent alone from the wallet,
-  // as before. Leave empty until Tacit confirms its relay takes per-order swap fees (WITNESS-SPEC.md §17.9).
-  coordinator: '',
+  // as before. Tacit's live relay settled paid batches (buy and sell) on 2026-12-14 (WITNESS-SPEC.md §17.5).
+  coordinator: 'https://wit-coordinator.fly.dev',
   // Chainlink ETH/USD (8 decimals): only to show dollar amounts next to ETH. Empty hides them.
   ethUsdFeed: '0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419',
 

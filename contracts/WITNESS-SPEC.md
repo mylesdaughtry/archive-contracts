@@ -454,6 +454,11 @@ code and its published minimum; it is **not yet confirmed with a live paid batch
   pool pricer would not find the WIT pool anyway (it looks only at 30/100/5 bps pools). A non-zero fee still
   keeps the swap off the free allowance. Whether Tacit's settle service (source not public) accepts or
   refuses an unpriced swap fee is **not confirmed**: ask Tacit before launch, especially for sells paid in WIT.
+  **Confirmed live 2026-12-14 on the Test pool:** the relay took both kinds in settle mode and sent them itself
+  (sender 0x7a0f…4331). A 4-order buy with a tETH fee on every order settled in one swap (0x4e9d8fbc…6c5b, block
+  26629891; the relay's balance rose by exactly the 0.000016 ETH of fees, net of gas). A 4-order sell with the fee in
+  the token (feeAsset set) settled in one swap (0x5431e79a…74fa, block 26629895; four 3.1 TEST fee mints to the relay).
+  All 8 outputs landed. Script: mint/dev/relay-paid-batch.mjs (private).
 - Gas moving between deposit and settle is covered (the half-of-quote rule).
 
 ### 17.6 What paying does NOT fix

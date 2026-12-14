@@ -12,7 +12,9 @@
 // per key in a round, 4), ORIGINS (comma list allowed by CORS), SIDES (buy,sell), TRUST_PROXY (1 behind ONE proxy that appends
 // the client address, bare or ip:port, as the last x-forwarded-for entry; read only from a loopback peer or one in
 // TRUSTED_PROXIES, and refused with a public BIND and no TRUSTED_PROXIES), RATE_GET/POST/JOIN and RATE_TOKEN_GET/POST
-// (per minute: per network, and per order token for a page's own order, sign and leave). Every number must be whole.
+// (per minute: per network, and per order token for a page's own order, sign and leave), FLY_PROXY (1 on Fly.io: the client is
+// the entry before Fly's own at the end of x-forwarded-for; needs FLY_APP_NAME, not with TRUST_PROXY), LOG_SOURCES (1 logs
+// each request's network, to check that reading after a deploy). Every number must be whole.
 //
 // GET  /v1/:side/round            the round's public state (phase, size, fee; never an order)
 // POST /v1/:side/join  {ticket, probe?, withdraw?} → { roundId, token }  (witness-trade orderTicket; probe: only find a note
@@ -93,7 +95,14 @@ const LOOPBACK = /^(127\.|::1$|::ffff:127\.|localhost$)/;
 const TRUSTED_PROXIES = (env.TRUSTED_PROXIES || '').split(',').map((x) => x.trim()).filter(Boolean);
 const fromProxy = (a) => LOOPBACK.test(String(a || '')) || TRUSTED_PROXIES.includes(String(a || '').replace(/^::ffff:/i, ''));
 if (env.TRUST_PROXY === '1' && !LOOPBACK.test(BIND) && !TRUSTED_PROXIES.length) { console.error('coordinator: TRUST_PROXY=1 with a non-loopback BIND lets any client pick its own address; bind to loopback or set TRUSTED_PROXIES'); process.exit(1); }
-if (env.TRUST_PROXY !== '1' && /^(127\.|::1$|localhost$)/.test(BIND)) {
+// On Fly.io (FLY_PROXY=1): Fly's proxy connects from addresses that change, so no list can name it. Its x-forwarded-for
+// always ends with the app's own Fly address, and the entry before that is the address Fly accepted the connection
+// from: a client can put anything in FRONT of the list, never after what Fly appends. Only inside a Fly Machine
+// (FLY_APP_NAME is set by Fly), whose port is reachable only through that proxy; never together with TRUST_PROXY.
+const FLY = env.FLY_PROXY === '1';
+if (FLY && (!env.FLY_APP_NAME || env.TRUST_PROXY === '1')) { console.error('coordinator: FLY_PROXY=1 runs only inside a Fly Machine (FLY_APP_NAME set) and not with TRUST_PROXY=1'); process.exit(1); }
+const flyClient = (xff) => { const l = String(xff || '').split(',').map((x) => x.trim()).filter(Boolean); return l.length >= 2 ? sourceOf(l[l.length - 2]) : null; };
+if (!FLY && env.TRUST_PROXY !== '1' && /^(127\.|::1$|localhost$)/.test(BIND)) {
   console.warn('[coordinator] WARNING: bound to loopback without TRUST_PROXY=1. Behind a proxy every client then counts as ONE network:');
   console.warn('[coordinator]          one shared ticket cap, and one client\'s strikes ban everyone. Set TRUST_PROXY=1 behind a proxy that sets x-forwarded-for.');
 }
@@ -122,7 +131,8 @@ createServer(async (req, res) => {
   }
   // trust a proxy's x-forwarded-for only when told one is in front (TRUST_PROXY=1), else anyone could dodge the limits
   const xff = env.TRUST_PROXY === '1' && fromProxy(req.socket.remoteAddress) && req.headers['x-forwarded-for'];
-  const ip = (xff && sourceOf(String(xff).split(',').pop())) || sourceOf(req.socket.remoteAddress) || 'unknown';
+  const ip = (FLY ? flyClient(req.headers['x-forwarded-for']) : xff && sourceOf(String(xff).split(',').pop())) || sourceOf(req.socket.remoteAddress) || 'unknown';
+  if (env.LOG_SOURCES === '1') console.log(`[coordinator] ${req.method} ${String(req.url).slice(0, 40)} source ${ip}`); // (to check the address reading after a deploy; off by default)
   const kind = req.method === 'GET' ? 'get' : 'post';
   try {
     // (a request target URL can't parse, e.g. "//x:99999/...", is a 400: never a throw outside this try, which would

@@ -2590,3 +2590,27 @@ test('IMD6 14: a kept record whose value is not what its commitment opens to is 
   const h = await w.T.witBalance({ walletPriv: WALLETS[0], events, spent: async () => false, kept: [bad] });
   assert.equal(h.wit.notes.length + h.eth.notes.length, 0);
 });
+
+test('Fly: FLY_PROXY=1 reads the client as the entry before Fly\'s own at the end of x-forwarded-for, ignores Fly-Client-IP, and runs only on Fly', async () => {
+  const { spawn, spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const file = fileURLToPath(new URL('./coordinator-server.mjs', import.meta.url));
+  const base = { ...process.env, RPC: 'http://127.0.0.1:1', RELAY: 'http://127.0.0.1:1' };
+  for (const extra of [{ FLY_PROXY: '1' }, { FLY_PROXY: '1', FLY_APP_NAME: 'x', TRUST_PROXY: '1' }]) {
+    const r = spawnSync(process.execPath, [file], { env: { ...base, PORT: '0', ...extra }, encoding: 'utf8', timeout: 10_000 });
+    assert.equal(r.status, 1); assert.match(r.stderr, /FLY_PROXY=1 runs only inside a Fly Machine/);
+  }
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const p = spawn(process.execPath, [file], { env: { ...base, PORT: String(port), FLY_PROXY: '1', FLY_APP_NAME: 'x', LOG_SOURCES: '1' } });
+  let out = ''; p.stdout.on('data', (d) => { out += d; });
+  try {
+    for (let k = 0; k < 100 && !/http:\/\//.test(out); k++) await sleep(50);
+    const get = (h) => fetch(`http://127.0.0.1:${port}/v1/buy/round`, { headers: h }).then((r) => r.text());
+    await get({ 'x-forwarded-for': '6.6.6.6, 203.0.113.7, 66.241.1.1', 'fly-client-ip': '7.7.7.7' }); // a client-made entry first, then Fly's two
+    await get({ 'x-forwarded-for': '2001:db8:1:2:3:4:5:6, 66.241.1.1' });
+    await get({ 'x-forwarded-for': '6.6.6.6' }); // one entry: not Fly's shape, the socket's own address counts
+    for (let k = 0; k < 40 && (out.match(/source /g) || []).length < 3; k++) await sleep(50);
+    const seen = [...out.matchAll(/source (\S+)/g)].map((m) => m[1]);
+    assert.deepEqual(seen, ['203.0.113.7', '2001:db8:1:2::/64', '127.0.0.1']);
+  } finally { p.kill(); }
+});
