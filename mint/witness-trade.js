@@ -552,7 +552,11 @@ export function makeWitnessTrade({ chainId = 1, pool: poolAddress, relayBase, rp
   const swapCtx = (it) => pool.intentContext(SWAP_TAG, chainBindingHex(), assetA, assetB,
     [[it.in.cx, it.in.cy, it.in.owner], [it.out.cx, it.out.cy, it.out.owner]],
     [BigInt(it.dirByte), it.amountIn, it.amountOut, it.minOut, BigInt(it.deadline), BigInt(it.fee)]); // = confidential-swap.js intentCtx
-  const joinCtx = (roundId, asset, cx, cy, owner, value) => pool.intentContext(JOIN_TAG, chainBindingHex(), asset, roundId, [[cx, cy, owner]], [BigInt(value)]);
+  // (with the pool the page read right before joining, when it sends one: signed with the note, so the coordinator
+  // models the page's minimum from the same read the page uses, and nobody else can change it)
+  const joinCtx = (roundId, asset, cx, cy, owner, value, at = null) => pool.intentContext(JOIN_TAG, chainBindingHex(), asset, roundId, [[cx, cy, owner]],
+    at ? [BigInt(value), BigInt(at.reserveA), BigInt(at.reserveB)] : [BigInt(value)]);
+  const RESERVE = /^[1-9]\d{0,39}$/;
   /// The fee-clearing price of a one-direction batch whose inputs net of fees total `total` (pool units of the input asset).
   function batchPrice(side, total, reserveA, reserveB) {
     const inAsset = sideAsset(side);
@@ -601,13 +605,16 @@ export function makeWitnessTrade({ chainId = 1, pool: poolAddress, relayBase, rp
   /// (whoever sent it) cannot put it in a round and get its owner struck. The coordinator sees `nk` at signing anyway, as
   /// the relay does for any swap. No blinding. `note.block` (the block that inserted the note) is required: the
   /// coordinator checks the note is in that block.
-  function orderTicket({ note, roundId }) {
+  function orderTicket({ note, roundId, pool: at = null }) {
     if (!ROUND_ID.test(String(roundId))) throw new Error('ticket: round id must be 32 bytes of hex');
     if (note.block == null) throw new Error('ticket: the note\'s block is needed (where the pool inserted it)');
     const leaf = ownedNote(note, 'ticket');
-    const ctx = joinCtx(roundId, note.asset, note.cx, note.cy, note.owner, note.value);
+    const anchor = at ? { reserveA: BigInt(at.reserveA).toString(), reserveB: BigInt(at.reserveB).toString() } : null;
+    if (anchor && !(RESERVE.test(anchor.reserveA) && RESERVE.test(anchor.reserveB))) throw new Error('ticket: the pool read must be two positive reserves');
+    const ctx = joinCtx(roundId, note.asset, note.cx, note.cy, note.owner, note.value, anchor);
     const sig = pool.openingSigma(BigInt(note.value), BigInt(note.blinding), ctx, pool.deriveOpeningNonce(BigInt(note.blinding), ctx, 'witness-batch-join'));
-    return { roundId, asset: note.asset, leaf, cx: note.cx, cy: note.cy, owner: note.owner, nk: note.secret, amountIn: BigInt(note.value).toString(), sigR: ptHexOf(sig.R), sigZ: scHexOf(sig.z), block: Number(note.block) };
+    return { roundId, asset: note.asset, leaf, cx: note.cx, cy: note.cy, owner: note.owner, nk: note.secret, amountIn: BigInt(note.value).toString(), sigR: ptHexOf(sig.R), sigZ: scHexOf(sig.z), block: Number(note.block),
+      ...(anchor ? { pool: anchor } : {}) };
   }
   /// The chain's time (the latest block's timestamp, seconds): what a round's deadline is measured against.
   async function chainTime() { return Number(BigInt((await need()('eth_getBlockByNumber', ['latest', false])).timestamp)); }
@@ -623,13 +630,18 @@ export function makeWitnessTrade({ chainId = 1, pool: poolAddress, relayBase, rp
     if (amountIn <= 0n || amountIn > JSON_MAX) throw new Error('ticket: amountIn out of range');
     const leaf = pool.leaf(t.asset, t.cx, t.cy, t.owner);
     if (t.leaf != null && lc(t.leaf) !== lc(leaf)) throw new Error('ticket: leaf does not match the note');
-    const ctx = joinCtx(roundId, t.asset, t.cx, t.cy, t.owner, amountIn);
+    let at = null;
+    if (t.pool != null) {
+      if (typeof t.pool !== 'object' || !RESERVE.test(String(t.pool.reserveA)) || !RESERVE.test(String(t.pool.reserveB))) throw new Error('ticket: the pool read must be two positive reserves');
+      at = { reserveA: BigInt(t.pool.reserveA), reserveB: BigInt(t.pool.reserveB) };
+    }
+    const ctx = joinCtx(roundId, t.asset, t.cx, t.cy, t.owner, amountIn, at);
     let ok = false;
     try { ok = pool.verifyOpeningSigma(t.cx, t.cy, amountIn, String(t.sigR), String(t.sigZ), ctx); } catch { ok = false; }
     if (!ok) throw new Error('ticket: the proof that you hold this note did not check');
     const block = Number(t.block);
     if (!(Number.isSafeInteger(block) && block > 0)) throw new Error('ticket: the note\'s block is needed');
-    return { leaf, asset: t.asset, amountIn, owner: t.owner, cx: t.cx, cy: t.cy, block, nullifier: pool.nativeNu(t.owner, t.nk, leaf) };
+    return { leaf, asset: t.asset, amountIn, owner: t.owner, cx: t.cx, cy: t.cy, block, nullifier: pool.nativeNu(t.owner, t.nk, leaf), joinPool: at };
   }
 
   /// BUYER, round 2: sign this wallet's order in the coordinator's priced round. `round` (what the coordinator showed this

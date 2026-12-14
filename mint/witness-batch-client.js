@@ -27,8 +27,16 @@
 //  - 'settled' only when the named transaction holds this page's note or the note reads spent; anything else
 //    (unspent, or a read that failed) waits out the deadline. Once anything is signed, nothing the coordinator sends
 //    (an answer of the wrong shape included) ends the wait early.
-//  - a page reloaded mid-round asks to join once, gets its note's token back, and learns from the coordinator the pass
-//    and deadline it signed before (lastSigned), so it waits that order out like any other.
+//  - before anything else, in any phase, the page asks once (a probe, which joins nothing new) whether its note is
+//    already in the round: a page reloaded mid-round gets its token back before any check of its own can turn it away,
+//    and learns the pass and deadline it signed before (lastSigned), so it waits that order out like any other. The
+//    probe counts only once the coordinator answers it.
+//  - every ticket signs the pool the page read right before joining; the coordinator holds the page to that same read,
+//    so it can take out (no strike) any order the page would refuse instead of making the page decline.
+//  - a round full for its size or for the prices pages joined at keeps the order as standby: the page waits, and signs
+//    if a later pass has a place for it.
+//  - Leave while a join is still out asks the coordinator for that note's token, so the ticket it may have taken is
+//    left too, and nobody is struck for it.
 
 const json = (v) => JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? x.toString() : x));
 const big = (r) => r && Object.fromEntries(Object.entries(r).map(([k, v]) => [k, ['reserveA', 'reserveB', 'priceNum', 'priceDen', 'total', 'fee', 'deadline', 'amountIn'].includes(k) ? BigInt(v) : v]));
@@ -56,7 +64,7 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
   const post = (path, b) => call(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: json(b) });
   const until = Date.now() + maxWaitMs;
 
-  let token = null;
+  let token = null, inFlight = null;
   // the note's nullifier: what tells whether a batch spent it (a note from a deposit doesn't carry one yet)
   const nullifier = note.nullifier ?? trade.pool.nativeNu(note.owner, note.secret, note.leaf ?? trade.pool.leaf(note.asset, note.cx, note.cy, note.owner));
   const outs = new Map(); // pass → the note that pass's order makes (null: signed by an earlier copy of this page)
@@ -97,17 +105,17 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
   };
 
   try {
-  // 1. join an open round
+  // 1. join an open round. First, in whatever phase, ask once whether this note is already in the round (a page
+  // reloaded mid-round gets its token back, and with it any order it signed, before any check of its own could turn
+  // it away): a probe joins nothing new. It counts as asked only once the coordinator answers it.
   let probed = false;
   while (!token) {
     if (Date.now() > until) return { status: 'timeout' };
     const v = await get('/round');
-    // a round taking orders; or, once, a round being priced, signed or sent: a page reloaded mid-round gets its note's
-    // token back (the coordinator answers a ticket already in the round in any phase), and with it any order it signed
-    const probe = isObj(v) && !probed && ['pricing', 'sign', 'send'].includes(v.phase);
-    if (probe) probed = true;
+    const probe = isObj(v) && !probed && ['join', 'pricing', 'sign', 'send'].includes(v.phase);
     if (isObj(v) && (v.phase === 'join' || probe)) {
-      // the pool right now: the price this join is made at (read before every attempt, kept only for the one that works)
+      // the pool right now: the price this join is made at (read before every attempt, signed into its ticket, kept
+      // only for the one that works). The coordinator holds the page to the same read.
       let pool;
       try {
         const p = await trade.readPool();
@@ -118,25 +126,34 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
         if (++quoteFails >= 3) return { status: 'out', why: `could not read the relay's quote or the pool to check the round (${e.message}): try again, or swap it alone` };
         await wait(pollMs, signal); continue;
       }
-      if (!probe) {
-        // a round taking orders: its fee against the 10% cap and against the page's own quote (the coordinator could set
-        // it anywhere under the cap). (A probe joins nothing new: it only finds a note already in the round, whose fee
-        // is checked again before any signature.)
-        const fee = BigInt(v.fee), value = BigInt(note.value);
-        if (fee * 10000n > value * BigInt(maxFeeBps)) return { status: 'out', why: `the round's fee is more than ${maxFeeBps / 100}% of this note: swap it alone` };
-        let cap;
-        try { cap = await feeCap(pool); quoteFails = 0; }
-        catch (e) {
-          if (++quoteFails >= 3) return { status: 'out', why: `could not read the relay's quote or the pool to check the round (${e.message}): try again, or swap it alone` };
-          await wait(pollMs, signal); continue;
-        }
-        if (fee > cap) return { status: 'out', why: `the round's fee (${fee}) is more than 1.5x the relay's quote (${ownFee}): swap it alone` };
+      const ticket = trade.orderTicket({ note, roundId: v.roundId, pool });
+      if (probe) {
+        try {
+          const j = await post('/join', { ticket, probe: true });
+          probed = true;
+          if (isObj(j) && typeof j.token === 'string' && j.token) { token = j.token; joinPool = pool; onState({ step: 'rejoined', roundId: v.roundId }); break; }
+        } catch (e) { if (!TRANSIENT.test(e.message)) probed = true; }
+        if (!probed) { await wait(pollMs, signal); continue; }
+        if (v.phase !== 'join') { await wait(pollMs, signal); continue; }
       }
+      // a round taking orders: its fee against the 10% cap and against the page's own quote (the coordinator could set
+      // it anywhere under the cap)
+      const fee = BigInt(v.fee), value = BigInt(note.value);
+      if (fee * 10000n > value * BigInt(maxFeeBps)) return { status: 'out', why: `the round's fee is more than ${maxFeeBps / 100}% of this note: swap it alone` };
+      let cap;
+      try { cap = await feeCap(pool); quoteFails = 0; }
+      catch (e) {
+        if (++quoteFails >= 3) return { status: 'out', why: `could not read the relay's quote or the pool to check the round (${e.message}): try again, or swap it alone` };
+        await wait(pollMs, signal); continue;
+      }
+      if (fee > cap) return { status: 'out', why: `the round's fee (${fee}) is more than 1.5x the relay's quote (${ownFee}): swap it alone` };
+      inFlight = ticket; // (a Leave while this is out: the coordinator may have taken it; see the abort handler)
       try {
-        const j = await post('/join', { ticket: trade.orderTicket({ note, roundId: v.roundId }) });
+        const j = await post('/join', { ticket });
         if (!isObj(j) || typeof j.token !== 'string' || !j.token) throw new Error('the coordinator sent no token; try again in a moment');
         token = j.token; joinPool = pool; onState({ step: 'joined', roundId: v.roundId, count: v.count + 1, fee: BigInt(v.fee) });
-      } catch (e) { if (!TRANSIENT.test(e.message) && !probe) return { status: 'out', why: e.message }; }
+      } catch (e) { if (signal?.aborted) throw e; if (!TRANSIENT.test(e.message)) { inFlight = null; return { status: 'out', why: e.message }; } }
+      inFlight = null;
     } else onState({ step: 'waiting for the next round', phase: v?.phase });
     if (!token) await wait(pollMs, signal);
   }
@@ -225,12 +242,23 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
     } else if (v.phase === 'out' || v.phase === 'unknown') {
       // (a restarted coordinator, or a ticket dropped while an order of ours was out: afterSigning waits out the deadline)
       return afterSigning(v.why || 'the coordinator no longer has this order');
-    } else onState({ step: v.phase === 'send' ? 'sending' : 'waiting for the round', count: v.count });
+    } else onState({ step: v.standby ? 'standby' : v.phase === 'send' ? 'sending' : 'waiting for the round', count: v.count });
     await wait(pollMs, signal);
   }
   } catch (e) {
     // the buyer stopped (the page's Leave button aborts `signal`): tell the coordinator, so nobody is struck for it
     if (signal?.aborted) {
+      // a join still out when the buyer left: the coordinator may have taken it. Ask again (not cancellable: a join of
+      // a note already in only returns its token), so the leave below can reach that ticket
+      // (a few times: the join may still be being checked when the first ask arrives)
+      for (let k = 0; !token && inFlight && k < 4; k++) {
+        if (k) await new Promise((ok) => setTimeout(ok, Math.max(pollMs, 250)));
+        try {
+          const r = await fetchImpl(base + '/join', { method: 'POST', headers: { 'content-type': 'application/json' }, body: json({ ticket: inFlight, probe: true }) });
+          const b = await r.json();
+          if (r.ok && isObj(b) && typeof b.token === 'string' && b.token) token = b.token;
+        } catch { /* unreachable: try again */ }
+      }
       // (a leave while the round is being priced is refused for a moment: retry it, or the ticket stays and is struck)
       for (let k = 0; token && k < 30; k++) {
         const r = await fetchImpl(base + '/leave', { method: 'POST', headers: { 'content-type': 'application/json' }, body: json({ token }) }).catch(() => null);

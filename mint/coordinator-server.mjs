@@ -8,12 +8,12 @@
 //
 // Env: PORT (8790), BIND (127.0.0.1; put a TLS proxy in front), POOL, MIN_ORDERS (4; 3 or more, or no default page can
 // join: the fee is split over MIN_ORDERS and a page caps it at 1.5x its own quote for 4), MAX_ORDERS (32), JOIN_MS (120000),
-// SIGN_MS (45000), MAX_IMPACT_BPS (1200: a round's price impact cap; must be under the page's 1500), RATE_GET / RATE_POST / RATE_JOIN (per address a minute), MAX_PER_SOURCE / MAX_PER_KEY (notes per address /
+// SIGN_MS (45000), MAX_IMPACT_BPS (1200: a round's price impact cap; 1 to 1400, at least 1% under the page's 1500), RATE_GET / RATE_POST / RATE_JOIN (per address a minute), MAX_PER_SOURCE / MAX_PER_KEY (notes per address /
 // per key in a round, 4), ORIGINS (comma list allowed by CORS), SIDES (buy,sell), TRUST_PROXY (1 behind a proxy that sets
 // x-forwarded-for).
 //
 // GET  /v1/:side/round            the round's public state (phase, size, fee; never an order)
-// POST /v1/:side/join  {ticket}   → { roundId, token }        (witness-trade orderTicket)
+// POST /v1/:side/join  {ticket, probe?} → { roundId, token }  (witness-trade orderTicket; probe: only find a note already in)
 // GET  /v1/:side/order  (header x-order-token)  this buyer's view: the priced round with their own amount, or the result
 //                                 (the token never goes in a URL, so it stays out of access logs)
 // POST /v1/:side/sign  {token, order}                         (witness-trade signOrder)
@@ -39,7 +39,7 @@ const opts = { minOrders: Number(env.MIN_ORDERS || 4), maxOrders: Number(env.MAX
 // The round fee is the relay quote split over MIN_ORDERS; a page accepts at most 1.5x its own quote for a batch of 4,
 // so MIN_ORDERS 2 or 1 (2x, 4x) would be refused by every page. A cap at or over the page's 15% gets rounds declined.
 if (!(Number.isInteger(opts.minOrders) && opts.minOrders >= 3)) { console.error('coordinator: MIN_ORDERS must be 3 or more (the page refuses a fee above 1.5x its own quote for 4 orders)'); process.exit(1); }
-if (!(Number.isInteger(opts.maxImpactBps) && opts.maxImpactBps > 0 && opts.maxImpactBps < 1500)) { console.error('coordinator: MAX_IMPACT_BPS must be 1 to 1499 (under the page\'s 1500)'); process.exit(1); }
+if (!(Number.isInteger(opts.maxImpactBps) && opts.maxImpactBps > 0 && opts.maxImpactBps <= 1400)) { console.error('coordinator: MAX_IMPACT_BPS must be 1 to 1400 (at least 1% under the page\'s 1500)'); process.exit(1); }
 const coords = Object.fromEntries((env.SIDES || 'buy,sell').split(',').map((side) => [side, makeCoordinator({ trade, records, chain, side, ...opts,
   log: (m) => console.log(`[${new Date().toISOString()}] ${side}: ${m}`) })]));
 
@@ -107,7 +107,7 @@ createServer(async (req, res) => {
     if (origin && !ORIGINS.includes(origin)) return send(res, 403, { error: 'origin not allowed' }, origin);
     if (!/^application\/json\b/i.test(String(req.headers['content-type'] || ''))) return send(res, 415, { error: 'send JSON (content-type: application/json)' }, origin);
     const b = await body(req);
-    if (what === 'join') { if (limited(ip, 'join', RATE.join)) return send(res, 429, { error: 'too many joins; slow down' }, origin); return send(res, 200, await co.join(b.ticket, { source: ip }), origin); }
+    if (what === 'join') { if (limited(ip, 'join', RATE.join)) return send(res, 429, { error: 'too many joins; slow down' }, origin); return send(res, 200, await co.join(b.ticket, { source: ip, probe: b.probe === true }), origin); }
     if (what === 'sign') return send(res, 200, co.sign(String(b.token || ''), b.order), origin);
     if (what === 'leave') return send(res, 200, co.leave(String(b.token || '')), origin);
     return send(res, 404, { error: 'not found' }, origin);
