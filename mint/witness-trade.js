@@ -569,6 +569,11 @@ export function makeWitnessTrade({ chainId = 1, pool: poolAddress, relayBase, rp
     if (!(rIn > 0n && rOut > 0n)) throw new Error('batch: the pool is empty');
     return BigInt(net) * rOut * (10000n - BigInt(M.feeBps)) / (rIn * 10000n);
   }
+  /// What one order of `net` (input-asset units) gets at a round's clearing price (B per A as priceNum/priceDen).
+  function batchOut(side, net, priceNum, priceDen) {
+    const aToB = lc(sideAsset(side)) === lc(assetA);
+    return aToB ? BigInt(net) * BigInt(priceNum) / BigInt(priceDen) : BigInt(net) * BigInt(priceDen) / BigInt(priceNum);
+  }
   /// How far (bps, rounded up) a one-direction batch of `total` clears below the pool's marginal price after the fee:
   /// the price impact of the round's size. The same for every order in the round (they all clear at one price), so the
   /// coordinator caps a round with it and a page bounds what it signs with it (WITNESS-SPEC §17.9).
@@ -1027,7 +1032,7 @@ export function makeWitnessTrade({ chainId = 1, pool: poolAddress, relayBase, rp
     readPool, poolMinted, nextWrapIndex, quoteBuy, quoteSell,
     seedPool, buy, buildWrap, buildWrapSwap, swapNote, swapNotes, merge, sell, unwrap,
     notesIn, witBalance, nullifierSpent, submit, settle, quoteRelayFees, checkTippedDeposit, tippedWrapCalldata,
-    orderTicket, checkTicket, signOrder, checkSignedOrder, assembleSwap, settleBatch, orderLanded, batchPrice, marginalOut, batchImpactBps, chainTime,
+    orderTicket, checkTicket, signOrder, checkSignedOrder, assembleSwap, settleBatch, orderLanded, batchPrice, batchOut, marginalOut, batchImpactBps, chainTime,
   };
 }
 

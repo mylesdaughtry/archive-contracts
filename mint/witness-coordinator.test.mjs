@@ -978,25 +978,22 @@ test('IMD2 1: a note too big to share a round is refused at join, so early joine
   assert.equal(w3.co._strikes.size, 0);
 });
 
-test('IMD2 1: a page cut from a round for its size rejoins the next round by itself (nothing signed)', async () => {
+test('IMD2 1: a page cut from a round for its size is told to join the next round (nothing signed, no strike)', async () => {
   const w = world({ values: tenth(5), co: { minOrders: 3 } }); // 3 x 0.1 = 8.2%, 4 = 10.6%, 5 = 12.9%: the 5th is cut
   await w.co.tick();
   const others = await joinAll(w, [0, 1, 2, 3]);
-  const steps = []; const ctl = new AbortController();
-  const p = pageOf(w, 4, { signal: ctl.signal, onState: (st) => steps.push(st.step + (st.why ? ': ' + st.why : '')) });
+  const p = pageOf(w, 4);
   for (let k = 0; k < 200 && w.co.publicView().count < 5; k++) await sleep(5);
   w.clock.ms += 61_000; await w.co.tick();
-  await signAll(w, others, [0, 1, 2, 3]);
-  await w.co.tick(); // settles the four; the next round opens
-  for (let k = 0; k < 400 && w.co.publicView().count < 1; k++) await sleep(5);
-  assert.ok(steps.some((x) => /full for the pool/.test(x)), steps.join(' | '));
-  assert.equal(w.co.publicView().count, 1, 'the cut page is in the next round');
-  ctl.abort();
   const r = await p;
-  assert.equal(r.status, 'out'); assert.equal(w.co._strikes.size, 0);
+  assert.equal(r.status, 'out'); assert.match(r.why, /full for the pool.*join the next round/);
+  await signAll(w, others, [0, 1, 2, 3]);
+  await w.co.tick();
+  assert.equal(w.co._history()[0].result.count, 4);
+  assert.equal(w.co._strikes.size, 0);
 });
 
-test('IMD2 2: a pool pushed between joining and pricing is refused by every page: the minimum is from the joined price', async () => {
+test('IMD2 2: a pool pushed between joining and pricing is refused: the coordinator takes the tickets out, and a page refuses on its own', async () => {
   const w = world({ values: tenth(4), co: SERVER });
   await w.co.tick();
   const pages = [0, 1, 2, 3].map((i) => pageOf(w, i));
@@ -1004,11 +1001,23 @@ test('IMD2 2: a pool pushed between joining and pricing is refused by every page
   // a 3.3 ETH buy before pricing: the pool doubles on the ETH side (WIT about 4x dearer)
   w.state.reserves = { reserveA: 660_000_000n, reserveB: 333_333_333_333_334n };
   w.clock.ms += 121_000; await w.co.tick();
-  assert.equal(w.co.publicView().phase, 'sign');
-  const res = await Promise.all(pages); // (no tick meanwhile: every page sees pass 1)
+  const res = await Promise.all(pages);
   assert.deepEqual(res.map((r) => r.status), ['out', 'out', 'out', 'out']);
-  for (const r of res) assert.match(r.why, /more than 15% worse than when you joined/);
+  for (const r of res) assert.match(r.why, /price moved more than 14.5% from when you joined/);
   assert.equal(w.state.sent.length, 0, 'nothing signed, nothing sent');
+  assert.equal(w.co._strikes.size, 0, 'taken out by the coordinator: no page declined, nobody struck');
+  // and a page whose own read of the price at joining is worse than the coordinator's still refuses on its own
+  const w3 = world({ values: tenth(4), co: SERVER });
+  await w3.co.tick();
+  const T3 = pageTrade(w3); let first = true;
+  T3.readPool = async () => { if (first) { first = false; return { init: true, reserveA: 300_000_000n, reserveB: 720_000_000_000_000n }; } return w3.trade.readPool(); };
+  const p3 = pageOf(w3, 0, { trade: T3 });
+  for (let k = 0; k < 200 && w3.co.publicView().count < 1; k++) await sleep(5);
+  const o3 = await joinAll(w3, [1, 2, 3]);
+  w3.clock.ms += 121_000; await w3.co.tick();
+  const r3 = await p3;
+  assert.equal(r3.status, 'out'); assert.match(r3.why, /more than 15% worse than when you joined/);
+  void o3;
   // control: the same pool not pushed settles (and a price that rose since joining is no reason to refuse)
   const w2 = world({ values: tenth(4), co: SERVER });
   await w2.co.tick();
@@ -1019,21 +1028,23 @@ test('IMD2 2: a pool pushed between joining and pricing is refused by every page
   assert.deepEqual(res2.map((r) => r.status), ['settled', 'settled', 'settled', 'settled'], JSON.stringify(res2.map((r) => r.why)));
 });
 
-test('IMD2 2: a sell page prices its own fee quote at the pool it joined at, not a pool pushed since', async () => {
+test('IMD2 2: a sell page prices its own fee quote at the pool it joined at, not the pool as it moved since', async () => {
   const w = world({ values: V4, side: 'sell' });
   await w.co.tick();
   const asked = [];
   const T = pageTrade(w); T.quoteRelayFees = async (o) => { asked.push(o.reserves ? [o.reserves.reserveA, o.reserves.reserveB] : null); return { orderFee: FEE }; };
-  const p = pageOf(w, 0, { side: 'sell', trade: T });
+  const ctl = new AbortController();
+  const p = pageOf(w, 0, { side: 'sell', trade: T, signal: ctl.signal });
   for (let k = 0; k < 200 && w.co.publicView().count < 1; k++) await sleep(5);
   const joined = [330_000_000n, 660_000_000_000_000n];
   const others = await joinAll(w, [1, 2]);
-  w.state.reserves = { reserveA: 165_000_000n, reserveB: 1_320_000_000_000_000n }; // pushed: WIT 4x cheaper
+  w.state.reserves = { reserveA: 326_700_000n, reserveB: 666_666_666_666_667n }; // a sell since: WIT 2% cheaper
   w.clock.ms += 61_000; await w.co.tick();
   for (let k = 0; k < 400 && !w.co._state()?.signed?.has(lc(w.notes[0].leaf)) && !(await Promise.race([p.then(() => true), sleep(1).then(() => false)])); k++);
   assert.ok(asked.length >= 2);
   for (const a of asked) assert.deepEqual(a, joined, 'every quote at the joined pool');
-  void others; void p.catch(() => {});
+  ctl.abort(); await p.catch(() => {});
+  void others;
 });
 
 test('IMD2 3: a lost /join answer retried after the round priced gets the same token, and the page signs (nobody struck)', async () => {
@@ -1249,4 +1260,96 @@ test('IMD2 12: the server refuses to start with MIN_ORDERS under 3 or MAX_IMPACT
     const r = run(env);
     assert.equal(r.status, 1); assert.match(r.stderr, msg);
   }
+});
+
+// ---- regression check of 5ebef8e (2026-12-14): a fresh read of the diff against the earlier guarantees ----
+
+test('regression: round N\'s own batch moves the price; cut pages are told to rejoin, and pages that join N+1 after it sign (no declines, no strikes)', async () => {
+  const w = world({ values: tenth(8), co: { minOrders: 3 } });
+  // the relay lands the batch AND the pool moves the way a real buy batch moves it
+  w.state.relay = async (job) => {
+    const tx = w.state.landJob(job);
+    const snap = w.co._state().snapshot;
+    const pr = w.trade.batchPrice('buy', snap.total, snap.reserveA, snap.reserveB);
+    w.state.reserves = { reserveA: snap.reserveA + snap.total, reserveB: snap.reserveB - snap.total * pr.priceNum / pr.priceDen };
+    return { status: 'settled', txHash: tx };
+  };
+  await w.co.tick();
+  const others = await joinAll(w, [0, 1, 2, 3]);
+  const cut = [4, 5].map((i) => pageOf(w, i));
+  for (let k = 0; k < 400 && w.co.publicView().count < 6; k++) await sleep(5);
+  w.clock.ms += 61_000; await w.co.tick();
+  await signAll(w, others, [0, 1, 2, 3]);
+  await w.co.tick(); // N lands (about 10% impact), the pool moves, N+1 opens
+  const rc = await Promise.all(cut);
+  assert.deepEqual(rc.map((r) => r.status), ['out', 'out']);
+  for (const r of rc) assert.match(r.why, /join the next round/);
+  // the two cut buyers join again (fresh pages, the price read now), with a third: N+1 prices after N's move and settles
+  const next = [4, 5, 6].map((i) => pageOf(w, i));
+  const res = await drive(w, next, { stepMs: 31_000 });
+  assert.deepEqual(res.map((r) => r.status), ['settled', 'settled', 'settled'], JSON.stringify(res.map((r) => r.why)));
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('regression: a market move past the page\'s limit since joining takes tickets out at pricing (no strike); a smaller one settles', async () => {
+  const w = world({ values: tenth(4), co: SERVER });
+  await w.co.tick();
+  const pages = [0, 1, 2, 3].map((i) => pageOf(w, i)); // all four from one network ('page'): a second decline would be a strike
+  for (let k = 0; k < 400 && w.co.publicView().count < 4; k++) await sleep(5);
+  w.state.reserves = { reserveA: 350_000_000n, reserveB: 622_285_714_285_715n }; // a 0.2 ETH buy: WIT ~12% dearer
+  w.clock.ms += 121_000; await w.co.tick();
+  const res = await Promise.all(pages);
+  assert.deepEqual(res.map((r) => r.status), ['out', 'out', 'out', 'out']);
+  for (const r of res) assert.match(r.why, /price moved/);
+  assert.equal(w.co._strikes.size, 0, 'no page declined');
+  // 2% move: the round goes ahead
+  const w2 = world({ values: tenth(4), co: SERVER });
+  await w2.co.tick();
+  const pages2 = [0, 1, 2, 3].map((i) => pageOf(w2, i));
+  for (let k = 0; k < 400 && w2.co.publicView().count < 4; k++) await sleep(5);
+  w2.state.reserves = { reserveA: 333_300_000n, reserveB: 653_465_346_534_654n };
+  const res2 = await drive(w2, pages2, { stepMs: 31_000 });
+  assert.deepEqual(res2.map((r) => r.status), ['settled', 'settled', 'settled', 'settled'], JSON.stringify(res2.map((r) => r.why)));
+  assert.equal(w2.co._strikes.size, 0);
+});
+
+test('regression: a page reloaded after a later pass was priced learns the pass it signed before and waits it out', async () => {
+  const w = world({ values: [...V4, 900_000n] });
+  await w.co.tick();
+  const tokens = await joinAll(w, [0, 1, 2, 3, 4]);
+  w.clock.ms += 61_000; await w.co.tick();
+  await signAll(w, tokens, [0, 1, 2, 3]); // note 4 never signs
+  w.clock.ms += 31_000; await w.co.tick(); // note 4 dropped: pass 2, which note 0 has not signed
+  assert.equal(w.co.publicView().pass, 2);
+  const base = fetchFor(w.co); let forget = false;
+  const fetchImpl = async (url, init) => (forget && /\/order/.test(url) ? { status: 200, ok: true, json: async () => ({ phase: 'unknown' }) } : base(url, init));
+  const steps = [];
+  const T = pageTrade(w); T.signOrder = async () => { throw new Error('order: test page signs nothing'); };
+  const p = pageOf(w, 0, { fetchImpl, trade: T, onState: (st) => steps.push(st.step + (st.pass ? ':' + st.pass : '')) });
+  for (let k = 0; k < 400 && !steps.includes('already signed:1'); k++) await sleep(5);
+  assert.ok(steps.includes('already signed:1'), steps.join(' | '));
+  const r = Promise.race([p.then(() => 'returned'), sleep(60).then(() => 'waiting')]);
+  assert.equal(await r, 'waiting', 'pass 1 can still land: the page does not call the note untouched');
+  w.clock.chainSecs += 3600;
+  assert.equal((await p).status, 'out');
+});
+
+test('regression: a node that has the notes spent but not yet their spending block strikes nobody; the landing is recorded once it catches up', async () => {
+  const w = world({ values: V4 });
+  const tokens = await toSign(w);
+  await signAll(w, tokens, [0, 1, 2, 3]);
+  let job1 = null;
+  w.state.relay = async (job) => { job1 = job; return { status: 'failed', error: 'timed out' }; };
+  await w.co.tick(); // pass 2
+  land(w, job1, 400, '0x' + 'b1'.repeat(32));
+  const lag = new Map(w.state.spentAt); for (const nu of job1.nullifiers) w.state.spentAt.delete(lc(nu)); // the node lags on the block search
+  await signAll(w, tokens, [0, 1, 2, 3]);
+  w.state.relay = async () => assert.fail('must not send: the notes are spent');
+  await w.co.tick();
+  assert.equal(w.co._strikes.size, 0, 'no strike on a lagging read');
+  assert.equal(w.co._history().length, 0);
+  w.state.spentAt = lag; // caught up
+  for (let k = 0; k < 4 && !w.co.orderView(tokens[0]).result; k++) { w.clock.ms += 16_000; await w.co.tick(); }
+  assert.equal(w.co.orderView(tokens[0]).result?.txHash, '0x' + 'b1'.repeat(32));
+  assert.equal(w.co._strikes.size, 0);
 });
