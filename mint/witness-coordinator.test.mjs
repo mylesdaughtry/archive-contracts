@@ -319,7 +319,7 @@ function fetchFor(co, { failOnce = {} } = {}) {
     try {
       if (!init.method) return resp(200, js(what === 'round' ? co.publicView() : co.orderView(init.headers?.['x-order-token'])));
       const b = JSON.parse(init.body);
-      if (what === 'join') return resp(200, js(await co.join(b.ticket, { source: 'page', probe: b.probe === true })));
+      if (what === 'join') return resp(200, js(await co.join(b.ticket, { source: 'page', probe: b.probe === true, withdraw: b.withdraw === true })));
       if (what === 'sign') return resp(200, js(co.sign(b.token, b.order)));
       if (what === 'leave') return resp(200, js(co.leave(b.token)));
     } catch (e) { return resp(400, { error: e.message }); }
@@ -1566,5 +1566,110 @@ test('IMD3 9: tickets past the cap wait as standby; when the ones that filled it
   await signAll(w, honest, [4, 5, 6, 7]);
   await w.co.tick();
   assert.equal(w.co._history()[0].result.count, 4);
+  assert.equal(w.co._strikes.size, 0);
+});
+
+// ---- IMD 2804cd4 (job 304035ca): no ticket's minimum holds a round back; Leave reaches a join still being checked ----
+
+test('IMD4 1: one ticket with a tight signed pool read (crafted) no longer holds every later ticket on standby: it waits, the rest price', async () => {
+  const w = world({ values: Array(5).fill(10_000_000n), co: SERVER });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId, r = w.state.reserves, T = w.trade;
+  const net = w.notes[0].value - FEE;
+  const cp = T.batchPrice('buy', net, r.reserveA, r.reserveB), got = T.batchOut('buy', net, cp.priceNum, cp.priceDen) * 10000n;
+  let lo = r.reserveB, hi = r.reserveB * 2n;
+  while (lo < hi) { const m = (lo + hi + 1n) / 2n; if (got >= T.marginalOut('buy', net, r.reserveA, m) * 8550n) lo = m; else hi = m - 1n; }
+  await w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid, pool: { reserveA: r.reserveA, reserveB: lo } }), { source: '6.6.6.6' });
+  for (let i = 1; i <= 4; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.0.${i}` });
+  for (let n = 0; n < 10 && w.co.publicView().phase === 'join'; n++) { w.clock.ms += 121_000; await w.co.tick(); }
+  assert.equal(w.co.publicView().phase, 'sign');
+  const pass = passOf(w).map((t) => lc(t.leaf));
+  assert.deepEqual(pass.sort(), [1, 2, 3, 4].map((i) => lc(w.notes[i].leaf)).sort());
+  const blocker = [...w.co._state().tickets.values()].find((t) => lc(t.leaf) === lc(w.notes[0].leaf));
+  assert.equal(w.co.orderView(blocker.token).standby, true, 'the tight ticket waits');
+  for (const t of passOf(w)) assert.ok(pageWould(w, t, w.co._state().snapshot));
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('IMD4 1: honest, no attacker: a page that joined before a market move waits, and the ones that joined after price (any move)', async () => {
+  for (const X of [336_000_000n, 340_000_000n, 346_000_000n, 350_000_000n, 352_000_000n, 353_000_000n]) {
+    const w = world({ values: Array(5).fill(10_000_000n), co: SERVER });
+    await w.co.tick();
+    const rid = w.co.publicView().roundId;
+    await w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid, pool: { ...w.state.reserves } }), { source: '10.0.0.0' });
+    w.state.reserves = { reserveA: X, reserveB: rBAt(X) };
+    for (let i = 1; i <= 4; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid, pool: { ...w.state.reserves } }), { source: `10.0.0.${i}` });
+    w.clock.ms += 121_000; await w.co.tick();
+    assert.equal(w.co.publicView().phase, 'sign', `move to ${X}: priced on the first window`);
+    const snap = w.co._state().snapshot;
+    assert.ok(snap.count >= 4, `${X}: ${snap.count}`);
+    for (const t of passOf(w)) assert.ok(pageWould(w, t, snap), `${X}: every page in the pass signs`);
+    assert.equal(w.co._strikes.size, 0);
+  }
+});
+
+test('IMD4 1: a tight ticket that still fits a minOrders round waits only if that lets a bigger round price; equal minimums keep join order', async () => {
+  // a tight ticket early in a crowd: without it, all 8 fit; with it, the round stops at a few
+  const w = world({ values: tenth(8), co: { minOrders: 4, maxOrders: 32, maxImpactBps: 1400 } });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId, r = w.state.reserves, T = w.trade;
+  const net = w.notes[0].value - FEE, four = 4n * net;
+  const cp = T.batchPrice('buy', four, r.reserveA, r.reserveB), got = T.batchOut('buy', net, cp.priceNum, cp.priceDen) * 10000n;
+  let lo = r.reserveB, hi = r.reserveB * 2n; // its page signs a round of 4, no bigger
+  while (lo < hi) { const m = (lo + hi + 1n) / 2n; if (got >= T.marginalOut('buy', net, r.reserveA, m) * 8550n) lo = m; else hi = m - 1n; }
+  await w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid, pool: { reserveA: r.reserveA, reserveB: lo } }), { source: '6.6.6.6' });
+  for (let i = 1; i < 8; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.${i}.1` });
+  w.clock.ms += 61_000; await w.co.tick();
+  const snap = w.co._state().snapshot;
+  assert.ok(snap, 'priced');
+  assert.ok(!passOf(w).some((t) => lc(t.leaf) === lc(w.notes[0].leaf)), 'the tight ticket waits: without it the round is bigger');
+  assert.ok(snap.count > 4, `${snap.count}`);
+  for (const t of passOf(w)) assert.ok(pageWould(w, t, snap));
+});
+
+test('IMD4 2: Leave while a slow join is still being checked: the withdraw marks the note, the join is refused when it finishes, nobody struck', async () => {
+  const w = world({ values: V4, co: { minOrders: 3 } });
+  await w.co.tick();
+  const ctl = new AbortController(), base = fetchFor(w.co);
+  let slow = true, joined = null;
+  w.state.hooks.spent = async () => { if (slow) { slow = false; await sleep(1500); } }; // the join's spent read hangs
+  const fetchImpl = async (url, init) => {
+    if (/\/join$/.test(url) && !/"probe":true/.test(init.body)) {
+      joined = base(url, init).catch((e) => e); // reaches the coordinator; the page never hears back
+      await sleep(10); ctl.abort(); throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+    }
+    return base(url, init);
+  };
+  const res = await pageOf(w, 0, { fetchImpl, signal: ctl.signal, pollMs: 2 });
+  assert.equal(res.status, 'out'); assert.match(res.why, /left the round/);
+  const late = await joined;
+  assert.match(String((await late.json()).error || ''), /left this round/, 'the late join is refused');
+  assert.equal(w.co.publicView().count, 0);
+  const tokens = await joinAll(w, [1, 2, 3]);
+  w.clock.ms += 61_000; await w.co.tick();
+  await signAll(w, tokens, [1, 2, 3]);
+  await w.co.tick();
+  assert.equal(w.co._history()[0].result.count, 3);
+  assert.equal(w.co._strikes.size, 0);
+  // the mark is per round: the next round takes the note
+  const r2 = w.co.publicView().roundId;
+  assert.ok((await w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: r2 }), { source: 'page' })).token);
+});
+
+test('IMD4 2: the withdraw is asked until answered: busy answers and a rate limit do not end it early', async () => {
+  const w = world({ values: V4, co: { minOrders: 3 } });
+  await w.co.tick();
+  const ctl = new AbortController(), base = fetchFor(w.co);
+  let refusals = 3, joined = null;
+  const fetchImpl = async (url, init) => {
+    if (/\/join$/.test(url) && /"withdraw":true/.test(init.body) && refusals-- > 0) return new Response(JSON.stringify({ error: 'too many joins; slow down' }), { status: 429 });
+    if (/\/join$/.test(url) && !/"probe":true/.test(init.body)) { joined = base(url, init).catch((e) => e); await sleep(1); ctl.abort(); throw Object.assign(new Error('aborted'), { name: 'AbortError' }); }
+    return base(url, init);
+  };
+  const res = await pageOf(w, 0, { fetchImpl, signal: ctl.signal, pollMs: 2 });
+  assert.equal(res.status, 'out');
+  await joined;
+  assert.equal(refusals, -1, 'asked past the three refusals');
+  assert.equal(w.co.publicView().count, 0, 'the join that went in was left by its token');
   assert.equal(w.co._strikes.size, 0);
 });

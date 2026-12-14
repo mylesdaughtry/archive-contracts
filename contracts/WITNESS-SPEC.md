@@ -574,7 +574,10 @@ How it behaves now (after both audits):
   as it is then (a bigger note is told to swap alone), so any `minOrders` tickets always fit together and no early
   ticket can crowd a round below `minOrders` (IMD 40f5c1d #1). At pricing a ticket the pool has since made too big
   leaves; then the pass is fitted in join order: a ticket is in if, with it, the total stays under the cap AND every
-  page in the pass would sign the price (its minimum above, checked 0.5% inside). The rest wait in the round as
+  page in the pass would sign the price (its minimum above, checked 0.5% inside). No ticket's minimum holds the
+  round back: a ticket already in whose page refuses a bigger pass (a pool read from before a market move, or a
+  crafted one) waits instead, and the pass is fitted again without it whenever that makes it bigger (IMD 2804cd4
+  #1). A page's minimum only falls as the total does, so every fit is a pass its pages sign. The rest wait in the round as
   standby, take a place if a later pass has one (a member declines, is dropped or leaves), and are told to join the
   next round when it settles (IMD 92e745b #2, 9f014bd #4, #9). A ticket its page would refuse even alone, at the pool
   now, leaves with no strike. If fewer than `minOrders` fit, the round waits for more joins before pricing again.
@@ -592,8 +595,11 @@ How it behaves now (after both audits):
   once answered, so a failed read retries it (IMD 9f014bd #6, #8). A reloaded page gets its token back before any fee
   check can turn it away, and learns from the coordinator the last pass and deadline its note signed (`lastSigned`,
   shown to that ticket only, in any phase), so it waits that order out like any other; the deadline it is told is
-  capped at 30 minutes from now. Leave while a join is still out asks for the note's token and leaves that ticket,
-  so nobody is struck for a join whose answer never arrived (IMD 9f014bd #7).
+  capped at 30 minutes from now. Leave while a join is still out withdraws it, asking until answered (busy and
+  rate-limited answers retry): a note already in gets its token back and is left; one not in yet (still being
+  checked, or not yet arrived) is marked as left this round, and that join is refused when it gets to its last check
+  (which has no await before the insert). Nobody is struck for a join whose answer never arrived (IMD 9f014bd #7,
+  2804cd4 #2).
 - A send is recorded as settled only from the chain: its notes all spent AND the spending block holding its output
   notes, the transaction named from the chain. That holds for the relay's "settled" too (its word alone settles
   nothing: IMD 40f5c1d #11), and notes each spent some other way are never a landing (#6). A failed read while

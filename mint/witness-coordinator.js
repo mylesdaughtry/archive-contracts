@@ -45,10 +45,12 @@
 //  - at pricing, a ticket the pool has since made too big leaves (no strike). Then the pass is fitted in join order: a
 //    ticket is in if, with it, the total stays under maxImpactBps AND every page in the pass would sign the price (a
 //    default page's minimum is its note's worth, less its 15%, at the round's reserves and at the pool its ticket
-//    signed when joining, the same read the page holds itself to; checked 0.5% inside). The rest wait in the round as
-//    standby and take a place if a later pass has one (a member declines, is dropped, or leaves); when the round
-//    settles they are told to join the next one. A ticket its page would refuse even alone, at the pool now (the
-//    market moved past its limit since it joined), leaves with no strike.
+//    signed when joining, the same read the page holds itself to; checked 0.5% inside). No ticket's minimum holds the
+//    round back: if one already in is what keeps later tickets out, it waits instead and the pass is fitted again
+//    without it, whenever that makes the pass bigger. The rest wait in the round as standby and take a place if a
+//    later pass has one (a member declines, is dropped, or leaves); when the round settles they are told to join the
+//    next one. A ticket its page would refuse even alone, at the pool now (the market moved past its limit since it
+//    joined), leaves with no strike.
 //  - leaves sent while the round is being priced are applied before the pass is fitted, and bar the note from this
 //    round, so holding places and leaving at pricing shuts nobody out.
 //  - a send of ours priced on reserves the pool no longer has can't land (a batch pins its reserves): its orders are
@@ -58,7 +60,9 @@
 //
 // Joining is safe to retry, in any phase: the same note joining again (a lost answer, then a retry, or a reloaded page)
 // gets its existing token back, and the pool read its new ticket signed. A join marked probe only looks: a note not in
-// the round gets no token. Only its key holder can make the ticket, so the token goes to nobody else.
+// the round gets no token. One marked withdraw (a page whose buyer pressed Leave while its join was out) gets the token
+// if the note is in (the page leaves with it), or else marks the note as left this round, so a join of it still being
+// checked, or not yet arrived, is refused and nobody is struck for it. Only its key holder can make the ticket, so the token goes to nobody else.
 
 import { feeLadderUp } from './witness-trade.js';
 
@@ -68,6 +72,7 @@ const defaultRand = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n));
 const MAP_CAP = 10_000;
 const capMap = (m) => { while (m.size > MAP_CAP) m.delete(m.keys().next().value); };
 const BUSY = 'the round is being priced or sent; try again in a moment';
+const LEFT = 'this note left this round; join the next round';
 
 export function makeCoordinator({
   trade, records, chain, side = 'buy',
@@ -135,14 +140,14 @@ export function makeCoordinator({
   async function open() {
     const fee = await roundFee();
     round = { id: rid(rand), side, fee, phase: 'join', openedAt: now(), closesAt: now() + joinMs, tickets: new Map(), pass: 0, tries: 0,
-      snapshot: null, signed: new Map(), witness: null, attempts: [], byNu: new Map(), declined: new Set(), declinesBy: new Map(), needsReprice: false, result: null };
+      snapshot: null, signed: new Map(), witness: null, attempts: [], byNu: new Map(), declined: new Set(), declinesBy: new Map(), withdrawn: new Set(), needsReprice: false, result: null };
     log(`round ${round.id.slice(0, 10)} open: ${side}, fee ${fee} per order`);
     return publicView();
   }
 
   /// A buyer joins with a ticket (trade.orderTicket). `source`: the client's address (the server passes it). Returns
   /// { roundId, token }: keep the token, it is how this buyer sees the priced round and sends the signed order.
-  async function join(ticket, { source = null, probe = false } = {}) {
+  async function join(ticket, { source = null, probe = false, withdraw = false } = {}) {
     if (!round) throw new Error('join: no round is open yet; try again in a moment');
     const r = round;
     const t = trade.checkTicket(ticket, { roundId: r.id, side });
@@ -152,7 +157,11 @@ export function makeCoordinator({
     const again = r.tickets.get(lc(t.leaf));
     if (again && lc(again.owner) === lc(t.owner)) { if (t.joinPool) again.joinPool = t.joinPool; return { roundId: r.id, token: again.token, existing: true }; }
     // a probe only looks for a note already in the round (a reloaded page asks before any check of its own): never joins
+    // a withdraw (Leave while this note's join was out, not in yet): marked as left this round, so a join of it still
+    // being checked, or not yet arrived, is refused (the last check and the insert have no await between them)
+    if (withdraw) { r.withdrawn.add(lc(t.leaf)); return { roundId: r.id, token: null, withdrawn: true }; }
     if (probe) return { roundId: r.id, token: null };
+    if (r.withdrawn.has(lc(t.leaf))) throw new Error(`join: ${LEFT}`);
     if (r.phase !== 'join') throw new Error(r.phase === 'sign' ? 'join: the round is not taking orders right now; try the next one' : `join: ${BUSY}`);
     if (banned(t.owner, source)) throw new Error('join: this key or network left rounds without signing too often, so it is not taken');
     if (r.declined.has(lc(t.leaf))) throw new Error('join: this note declined this round\'s price; join the next round');
@@ -176,6 +185,7 @@ export function makeCoordinator({
     if (r.tickets.size >= maxOrders) throw new Error('join: the round is full; try the next one');
     if (banned(t.owner, source)) throw new Error('join: this key or network left rounds without signing too often, so it is not taken');
     if (r.declined.has(lc(t.leaf))) throw new Error('join: this note declined this round\'s price; join the next round');
+    if (r.withdrawn.has(lc(t.leaf))) throw new Error(`join: ${LEFT}`);
     if (t.amountIn <= r.fee || r.fee * 10000n > t.amountIn * BigInt(maxFeeBps)) throw new Error(`join: the round's fee is more than ${maxFeeBps / 100}% of this note; swap it alone instead`);
     if (tickets().filter((x) => lc(x.owner) === lc(t.owner)).length >= maxTicketsPerOwner) throw new Error('join: too many notes from one key in this round');
     if (source && tickets().filter((x) => x.source === source).length >= maxTicketsPerSource) throw new Error('join: too many notes from one network in this round');
@@ -233,23 +243,41 @@ export function makeCoordinator({
   /// it, the total stays under maxImpactBps AND every page in it would sign the price; otherwise it waits as standby
   /// for a place (a later pass, if one opens). A ticket whose page would refuse even alone, at the pool now (the
   /// market moved past its page's limit since it joined), can't be priced this round: `gone`, out with no strike.
+  /// No ticket's minimum holds the round back: tickets already in whose pages refused a bigger pass ("binders": a
+  /// minimum tighter than the others', from a pool read before a market move, or crafted) wait instead, and the pass
+  /// is fitted again without them, as long as that makes it bigger. (A page's minimum only falls as the total does,
+  /// so each fit is a valid pass.)
   function fit(r) {
     const all = tickets().filter((t) => !t.leaving);
     const order = [...all.filter(pending), ...all.filter((t) => !pending(t))];
-    const kept = [], gone = [];
-    let sum = 0n;
-    for (const t of order) {
-      const s = sum + t.amountIn - round.fee;
-      if (pending(t)) { kept.push(t); sum = s; continue; }
-      if (trade.batchImpactBps(side, s, r.reserveA, r.reserveB) > maxImpactBps) continue;
-      const cp = trade.batchPrice(side, s, r.reserveA, r.reserveB);
-      if (![...kept, t].every((u) => pageTakes(u, cp, r))) {
-        if (!pageTakes(t, trade.batchPrice(side, t.amountIn - round.fee, r.reserveA, r.reserveB), r)) gone.push(t);
-        continue;
+    const gone = new Set();
+    const once = (skip) => {
+      const kept = [], binders = new Set();
+      let sum = 0n;
+      for (const t of order) {
+        if (skip.has(t)) continue;
+        const s = sum + t.amountIn - round.fee;
+        if (pending(t)) { kept.push(t); sum = s; continue; }
+        if (trade.batchImpactBps(side, s, r.reserveA, r.reserveB) > maxImpactBps) continue;
+        const cp = trade.batchPrice(side, s, r.reserveA, r.reserveB);
+        if (!pageTakes(t, cp, r)) {
+          if (!pageTakes(t, trade.batchPrice(side, t.amountIn - round.fee, r.reserveA, r.reserveB), r)) gone.add(t);
+          continue;
+        }
+        const no = kept.filter((u) => !pageTakes(u, cp, r));
+        if (no.length) { for (const u of no) if (!pending(u)) binders.add(u); continue; }
+        kept.push(t); sum = s;
       }
-      kept.push(t); sum = s;
+      return { kept, binders };
+    };
+    let skip = new Set(), best = once(skip);
+    while (best.binders.size) {
+      const more = new Set([...skip, ...best.binders]);
+      const next = once(more);
+      if (next.kept.length <= best.kept.length) break;
+      skip = more; best = next;
     }
-    return { kept, gone };
+    return { kept: best.kept, gone: [...gone] };
   }
   const MOVED = `the price moved more than ${(pageMaxImpactBps - 50) / 100}% from when you joined; join again at the new price`;
 

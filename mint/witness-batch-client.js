@@ -35,8 +35,9 @@
 //    so it can take out (no strike) any order the page would refuse instead of making the page decline.
 //  - a round full for its size or for the prices pages joined at keeps the order as standby: the page waits, and signs
 //    if a later pass has a place for it.
-//  - Leave while a join is still out asks the coordinator for that note's token, so the ticket it may have taken is
-//    left too, and nobody is struck for it.
+//  - Leave while a join is still out withdraws it, asking until answered: a note the coordinator took gets its token
+//    back and is left; one it is still checking (or has not seen yet) is marked as left this round, so that join is
+//    refused when it finishes. Nobody is struck for it.
 
 const json = (v) => JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? x.toString() : x));
 const big = (r) => r && Object.fromEntries(Object.entries(r).map(([k, v]) => [k, ['reserveA', 'reserveB', 'priceNum', 'priceDen', 'total', 'fee', 'deadline', 'amountIn'].includes(k) ? BigInt(v) : v]));
@@ -248,15 +249,17 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
   } catch (e) {
     // the buyer stopped (the page's Leave button aborts `signal`): tell the coordinator, so nobody is struck for it
     if (signal?.aborted) {
-      // a join still out when the buyer left: the coordinator may have taken it. Ask again (not cancellable: a join of
-      // a note already in only returns its token), so the leave below can reach that ticket
-      // (a few times: the join may still be being checked when the first ask arrives)
-      for (let k = 0; !token && inFlight && k < 4; k++) {
-        if (k) await new Promise((ok) => setTimeout(ok, Math.max(pollMs, 250)));
+      // a join still out when the buyer left: the coordinator may have taken it, or may still be checking it. Withdraw
+      // it (not cancellable): a note already in gets its token back, so the leave below reaches that ticket; one not in
+      // is marked as left this round, so the join can't land later. Asked until answered (busy and unreachable retry)
+      for (let k = 0; !token && inFlight && k < 60; k++) {
+        if (k) await new Promise((ok) => setTimeout(ok, Math.min(5000, Math.max(pollMs, 250) * Math.min(k, 4))));
         try {
-          const r = await fetchImpl(base + '/join', { method: 'POST', headers: { 'content-type': 'application/json' }, body: json({ ticket: inFlight, probe: true }) });
-          const b = await r.json();
+          const r = await fetchImpl(base + '/join', { method: 'POST', headers: { 'content-type': 'application/json' }, body: json({ ticket: inFlight, probe: true, withdraw: true }) });
+          const b = await r.json().catch(() => null);
           if (r.ok && isObj(b) && typeof b.token === 'string' && b.token) token = b.token;
+          else if (r.ok && isObj(b)) break; // marked: it can't land
+          else if (!(r.status === 429 || TRANSIENT.test(String(b?.error || '')))) break; // (a ticket the round can't take)
         } catch { /* unreachable: try again */ }
       }
       // (a leave while the round is being priced is refused for a moment: retry it, or the ticket stays and is struck)

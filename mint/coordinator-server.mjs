@@ -13,7 +13,8 @@
 // x-forwarded-for).
 //
 // GET  /v1/:side/round            the round's public state (phase, size, fee; never an order)
-// POST /v1/:side/join  {ticket, probe?} → { roundId, token }  (witness-trade orderTicket; probe: only find a note already in)
+// POST /v1/:side/join  {ticket, probe?, withdraw?} → { roundId, token }  (witness-trade orderTicket; probe: only find a note
+//   already in; withdraw: the buyer left while this join was out: the token if the note is in, else it can't join this round)
 // GET  /v1/:side/order  (header x-order-token)  this buyer's view: the priced round with their own amount, or the result
 //                                 (the token never goes in a URL, so it stays out of access logs)
 // POST /v1/:side/sign  {token, order}                         (witness-trade signOrder)
@@ -107,7 +108,7 @@ createServer(async (req, res) => {
     if (origin && !ORIGINS.includes(origin)) return send(res, 403, { error: 'origin not allowed' }, origin);
     if (!/^application\/json\b/i.test(String(req.headers['content-type'] || ''))) return send(res, 415, { error: 'send JSON (content-type: application/json)' }, origin);
     const b = await body(req);
-    if (what === 'join') { if (limited(ip, 'join', RATE.join)) return send(res, 429, { error: 'too many joins; slow down' }, origin); return send(res, 200, await co.join(b.ticket, { source: ip, probe: b.probe === true }), origin); }
+    if (what === 'join') { if (limited(ip, 'join', RATE.join)) return send(res, 429, { error: 'too many joins; slow down' }, origin); return send(res, 200, await co.join(b.ticket, { source: ip, probe: b.probe === true, withdraw: b.withdraw === true }), origin); }
     if (what === 'sign') return send(res, 200, co.sign(String(b.token || ''), b.order), origin);
     if (what === 'leave') return send(res, 200, co.leave(String(b.token || '')), origin);
     return send(res, 404, { error: 'not found' }, origin);
