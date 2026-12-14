@@ -561,13 +561,22 @@ How it behaves now (after both audits):
   the round's reserves against the live pool.
 - The server: rate limits are one counter per address a minute (constant memory), the order token travels in an
   `x-order-token` header (never in a URL or access log), and the strike and result maps are capped.
-- The page sets a minimum out by default (the note alone at the pool's price at join, less 5%; `minOut` overrides),
-  refuses a round fee over 1.5x its own relay quote, is handed each pass's new note before the order goes out (so it
-  can keep it), and checks the memo on chain is the one it sealed.
+- The page signs only a round whose size moves the price at most `maxImpactBps` (15% on the page) against the pool's
+  marginal price after its fee: its minimum on every pass is the note at that price less 15% (`minOut` adds a fixed
+  floor). The coordinator cuts each round at pricing to 12% (`MAX_IMPACT_BPS`), in join order, the rest out with no
+  strike, so an honest round is never declined for its size and adding size gets nobody struck (IMD 92e745b #2).
+- The page checks the round's fee against its OWN relay quote, for its own batch size (4), before joining and again
+  before every signature (`signOrder` `maxFee`): at most 1.5x. A quote it cannot read keeps the last good one; with
+  none it neither joins nor signs (IMD 92e745b #1). It is handed each pass's new note before the order goes out (so
+  it can keep it), and checks the memo on chain is the one it sealed.
+- Joining is safe to retry: the same note joining again gets its existing token back (IMD 92e745b #5). A failed
+  spent-read while looking for a landed send throws (the round re-prices, no strikes), never reads as "not spent"
+  (IMD 92e745b #4).
 - The page retries network errors and busy answers (a sign whose answer is lost included), declines only a round it
   actually refuses, retries a leave the coordinator is too busy for, and once it has signed anything it never calls
   the note untouched (whatever the coordinator says) until the note is spent or the chain passes the last signed
-  deadline (+5 minutes). A "settled" with no transaction is believed only if the note is spent. Chain time throughout.
+  deadline (+5 minutes). A "settled" whose transaction does not hold this page's note (or names none) is believed
+  only if the note is spent; otherwise the deadline is waited out (IMD 92e745b #3). Chain time throughout.
 - Privacy limits (by design, not fixed): a buyer sees the round's total and count, so a buyer who stays through a
   dropout can work out the dropout's exact amount, and sybils in a small round can work out the rest. The total is
   needed to check the price. The coordinator learns each note's leaf and value at join and its `nk` at join and

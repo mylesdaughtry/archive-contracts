@@ -560,6 +560,28 @@ export function makeWitnessTrade({ chainId = 1, pool: poolAddress, relayBase, rp
     const aToB = lc(inAsset) === lc(assetA);
     return clearingPriceBperA(solveClearing(aToB ? BigInt(total) : 0n, aToB ? 0n : BigInt(total), BigInt(reserveA), BigInt(reserveB), M.feeBps));
   }
+  /// What `net` (input-asset units) gets at the pool's marginal price after its swap fee: a trade of zero size.
+  function marginalOut(side, net, reserveA, reserveB) {
+    const inAsset = sideAsset(side);
+    if (!inAsset) throw new Error('batch: side is buy or sell');
+    const aToB = lc(inAsset) === lc(assetA);
+    const [rIn, rOut] = aToB ? [BigInt(reserveA), BigInt(reserveB)] : [BigInt(reserveB), BigInt(reserveA)];
+    if (!(rIn > 0n && rOut > 0n)) throw new Error('batch: the pool is empty');
+    return BigInt(net) * rOut * (10000n - BigInt(M.feeBps)) / (rIn * 10000n);
+  }
+  /// How far (bps, rounded up) a one-direction batch of `total` clears below the pool's marginal price after the fee:
+  /// the price impact of the round's size. The same for every order in the round (they all clear at one price), so the
+  /// coordinator caps a round with it and a page bounds what it signs with it (WITNESS-SPEC §17.9).
+  function batchImpactBps(side, total, reserveA, reserveB) {
+    const t = BigInt(total);
+    if (t <= 0n) return 0;
+    const p = batchPrice(side, t, reserveA, reserveB);
+    const aToB = lc(sideAsset(side)) === lc(assetA);
+    const got = aToB ? t * p.priceNum / p.priceDen : t * p.priceDen / p.priceNum; // the price is B per A
+    const m = marginalOut(side, t, reserveA, reserveB);
+    if (m === 0n) return 10000;
+    return got >= m ? 0 : Number(ceilDiv((m - got) * 10000n, m));
+  }
   function ownedNote(note, what) {
     const c = pool.commitXY(BigInt(note.value), note.blinding);
     if (lc(c.cx) !== lc(note.cx) || lc(c.cy) !== lc(note.cy)) throw new Error(`${what}: the note does not open to its value`);
@@ -610,9 +632,10 @@ export function makeWitnessTrade({ chainId = 1, pool: poolAddress, relayBase, rp
   /// checked before anything is signed: the pool, the side, the fee (on the ladder, at most `maxFeeBps` of the note), the
   /// deadline (in the future, at most `maxDeadlineSecs` away), that the price IS the fee-clearing price of the round's
   /// total (the settle program refuses any other), that the reserves are the pool's right now (when an rpc is set), and
-  /// that the note gets at least `minOut`. `now`: the chain's time in seconds. Returns { order } (public, for the
+  /// that the note gets at least `minOut`. `maxFee` (optional): the most this page pays per order, from its own relay
+  /// quote; a round fee above it is refused. `now`: the chain's time in seconds. Returns { order } (public, for the
   /// coordinator) and { outNote } (private: keep it; it is the note this order makes).
-  async function signOrder({ walletPriv, note, round, minOut = 0n, now, maxDeadlineSecs = 1800, maxFeeBps = 1000, checkPool = true } = {}) {
+  async function signOrder({ walletPriv, note, round, minOut = 0n, now, maxDeadlineSecs = 1800, maxFeeBps = 1000, maxFee = null, checkPool = true } = {}) {
     const id = identity(walletPriv);
     const leaf = ownedNote(note, 'order');
     if (!round || typeof round !== 'object') throw new Error('order: no round');
@@ -623,6 +646,7 @@ export function makeWitnessTrade({ chainId = 1, pool: poolAddress, relayBase, rp
     if (round.amountIn != null && BigInt(round.amountIn) !== value) throw new Error('order: the round lists another amount for this note');
     if (fee < 0n || fee >= value) throw new Error('order: the round\'s fee is not below the note');
     if (fee * 10000n > value * BigInt(maxFeeBps)) throw new Error(`order: the round's fee is more than ${Number(maxFeeBps) / 100}% of this note`);
+    if (maxFee != null && fee > BigInt(maxFee)) throw new Error(`order: the round's fee (${fee}) is above this page's cap (${BigInt(maxFee)}, 1.5x its own relay quote)`);
     if (!onFeeLadder(fee)) throw new Error('order: the round\'s fee is off the settle program\'s ladder');
     const rA = BigInt(round.reserveA), rB = BigInt(round.reserveB), total = BigInt(round.total);
     if (!(rA > 0n && rB > 0n)) throw new Error('order: the round names an empty pool');
@@ -1003,7 +1027,7 @@ export function makeWitnessTrade({ chainId = 1, pool: poolAddress, relayBase, rp
     readPool, poolMinted, nextWrapIndex, quoteBuy, quoteSell,
     seedPool, buy, buildWrap, buildWrapSwap, swapNote, swapNotes, merge, sell, unwrap,
     notesIn, witBalance, nullifierSpent, submit, settle, quoteRelayFees, checkTippedDeposit, tippedWrapCalldata,
-    orderTicket, checkTicket, signOrder, checkSignedOrder, assembleSwap, settleBatch, orderLanded, batchPrice, chainTime,
+    orderTicket, checkTicket, signOrder, checkSignedOrder, assembleSwap, settleBatch, orderLanded, batchPrice, marginalOut, batchImpactBps, chainTime,
   };
 }
 

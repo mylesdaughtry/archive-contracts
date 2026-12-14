@@ -204,7 +204,9 @@ test('tampering: every changed field is refused, and one wallet cannot sign for 
   const stolen = w.T.orderTicket({ note: w.notes[1], roundId: rid });
   await assert.rejects(w.co.join({ ...stolen, cx: w.notes[2].cx, cy: w.notes[2].cy, owner: w.notes[2].owner, leaf: undefined, amountIn: '2000000' }), /did not check|does not own/, 'a ticket for someone else\'s note');
   const tokens = await joinAll(w, [0, 1, 2]);
-  await assert.rejects(w.co.join(tk), /already in the round/);
+  // the same note again (a retry after a lost answer): one ticket, the same token (IMD 5)
+  assert.equal((await w.co.join(tk)).token, tokens[0]);
+  assert.equal(w.co.publicView().count, 3);
   w.clock.ms += 61_000; await w.co.tick();
   const view = w.co.orderView(tokens[0]);
   const good = (await buyerTrade().signOrder({ walletPriv: WALLETS[0], note: w.notes[0], round: view.round, now: w.clock.chainSecs, checkPool: false })).order;
@@ -760,7 +762,9 @@ test('review #1 (page): "settled" with no transaction is believed only if the no
   const w = world({ values: V4 });
   await w.co.tick();
   const T0 = pageTrade(w); T0.nullifierSpent = async () => false;
-  const p = batchSwap({ url: 'http://co', side: 'buy', trade: T0, checkPool: false, walletPriv: WALLETS[0], note: w.notes[0], fetchImpl: async (url, init) => (/\/order/.test(url) && w.co._state()?.signed?.size ? { status: 200, ok: true, json: async () => ({ phase: 'done', result: { status: 'settled', txHash: null } }) } : fetchFor(w.co)(url, init)), pollMs: 2, chainNow: async () => w.clock.chainSecs, maxWaitMs: 20_000 });
+  // (an unspent note after signing: the page waits out the order's deadline before calling it untouched)
+  const p = batchSwap({ url: 'http://co', side: 'buy', trade: T0, checkPool: false, walletPriv: WALLETS[0], note: w.notes[0], fetchImpl: async (url, init) => (/\/order/.test(url) && w.co._state()?.signed?.size ? { status: 200, ok: true, json: async () => ({ phase: 'done', result: { status: 'settled', txHash: null } }) } : fetchFor(w.co)(url, init)), pollMs: 2, chainNow: async () => w.clock.chainSecs, maxWaitMs: 20_000,
+    onState: (st) => { if (st.step === 'waiting out the deadline') w.clock.chainSecs += 3000; } });
   for (let k = 0; k < 100 && w.co.publicView().count === 0; k++) await sleep(5);
   for (const i of [1, 2, 3]) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: w.co.publicView().roundId }));
   w.clock.ms += 61_000; await w.co.tick();
@@ -797,4 +801,136 @@ test('review #4 + live #6: failing reads back off; only a failing scan back to t
   assert.equal(w.co._strikes.size, 0);
   w.state.hooks.witness = null; w.clock.ms += 31_000; await w.co.tick();
   assert.equal(w.co.publicView().phase, 'sign');
+});
+
+// ---- IMD review of 92e745b (job d08e69c8, 2026-12-14): one test per finding, from the report's own probes ----
+
+test('IMD 1 (P1): a round fee that rises after joining past 1.5x the page\'s own quote is declined at signing', async () => {
+  const w = world({ values: V4 });
+  await w.co.tick();
+  const T2 = pageTrade(w); T2.quoteRelayFees = async () => ({ orderFee: 13_000n }); // the page's own quote stays at 13,000
+  let why = null;
+  const p = batchSwap({ url: 'http://co', side: 'buy', trade: T2, checkPool: false, walletPriv: WALLETS[2], note: w.notes[2], fetchImpl: fetchFor(w.co), pollMs: 2, chainNow: async () => w.clock.chainSecs, maxWaitMs: 20_000,
+    onState: (st) => { if (st.step === 'waiting out the deadline') why = 'signed'; } });
+  for (let k = 0; k < 200 && w.co.publicView().count === 0; k++) await sleep(5);
+  assert.equal(w.co.publicView().count, 1, 'joined at 13,000');
+  w.state.fee = 60_000n; // the coordinator's quote jumps (3% of the 2,000,000 note: the ticket stays)
+  w.clock.ms += 61_000; await w.co.tick(); // not enough orders: back to join, refreshFee
+  assert.equal(w.co.publicView().fee, 60_000n);
+  for (const i of [1, 3]) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: w.co.publicView().roundId }));
+  w.clock.ms += 61_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'sign');
+  const r = await p;
+  assert.equal(r.status, 'out'); assert.match(r.why, /above this page's cap \(19500/);
+  assert.equal(why, null);
+  assert.equal(w.state.sent.length, 0, 'nothing sent with the page\'s order');
+});
+
+test('IMD 1 (P6): a relay quote the page cannot read means no join (fails closed), never an unchecked fee', async () => {
+  const w = world({ values: V4, co: { maxFeeBps: 1000 } });
+  w.state.fee = 190_000n; // 9.5% of the 2,000,000 note: under the 10% cap, 14.6x an honest quote
+  await w.co.tick();
+  const T2 = pageTrade(w); let reads = 0;
+  T2.quoteRelayFees = async () => { reads++; throw new Error('HTTP 429'); };
+  const r = await batchSwap({ url: 'http://co', side: 'buy', trade: T2, checkPool: false, walletPriv: WALLETS[2], note: w.notes[2], fetchImpl: fetchFor(w.co), pollMs: 2, chainNow: async () => w.clock.chainSecs, maxWaitMs: 20_000 });
+  assert.equal(r.status, 'out'); assert.match(r.why, /could not read the relay's quote/);
+  assert.equal(reads, 3, 'retried before giving up');
+  assert.equal(w.co.publicView().count, 0, 'never joined');
+  // and the page sizes its own quote: it asks for its own batch size, not the coordinator's minOrders
+  const asked = [];
+  const T3 = pageTrade(w); T3.quoteRelayFees = async (o) => { asked.push(o.orders); return { orderFee: 13_000n }; };
+  const r3 = await batchSwap({ url: 'http://co', side: 'buy', trade: T3, checkPool: false, walletPriv: WALLETS[2], note: w.notes[2], fetchImpl: fetchFor(w.co), pollMs: 2, chainNow: async () => w.clock.chainSecs, maxWaitMs: 2000 });
+  assert.equal(r3.status, 'out'); assert.match(r3.why, /1.5x/);
+  assert.deepEqual([...new Set(asked)], [4]);
+});
+
+test('IMD 2 (P4): four 0.1 ETH buyers on the 3.3 ETH launch pool settle with the defaults; nobody is struck', async () => {
+  const w = world({ values: [10_000_000n, 10_000_000n, 10_000_000n, 10_000_000n], co: { minOrders: 4 } });
+  await w.co.tick();
+  const pages = [0, 1, 2, 3].map((i) => batchSwap({ url: 'http://co', side: 'buy', trade: pageTrade(w), checkPool: false, walletPriv: WALLETS[i], note: w.notes[i], fetchImpl: fetchFor(w.co), pollMs: 2, chainNow: async () => w.clock.chainSecs, maxWaitMs: 20_000 }));
+  const res = await drive(w, pages, { stepMs: 2000 });
+  assert.deepEqual(res.map((r) => r.status), ['settled', 'settled', 'settled', 'settled'], JSON.stringify(res.map((r) => r.why)));
+  assert.equal(w.state.sent.length, 1);
+  assert.equal(w.state.sent[0].job.op.intents.length, 4);
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('IMD 2: a round is cut to the coordinator\'s price-impact cap (join order, no strikes); a note too big alone is told to swap alone', async () => {
+  // 3.3 ETH pool, a 9% cap: three 0.1 ETH notes fit (8.2%), the fourth and fifth are cut
+  const w = world({ values: [10_000_000n, 10_000_000n, 10_000_000n, 10_000_000n, 10_000_000n, 60_000_000n], co: { minOrders: 2, maxImpactBps: 900 } });
+  await w.co.tick();
+  const tokens = await joinAll(w, [5, 0, 1, 2, 3, 4]);
+  w.clock.ms += 61_000; await w.co.tick();
+  assert.match(w.co.orderView(tokens[0]).why, /alone/);
+  const snap = w.co._state().snapshot;
+  assert.ok(snap, 'priced');
+  assert.ok(w.trade.batchImpactBps('buy', snap.total, snap.reserveA, snap.reserveB) <= 900);
+  const cut = tokens.slice(1).filter((t) => /full for the pool/.test(w.co.orderView(t).why || ''));
+  assert.ok(cut.length >= 1, 'some cut');
+  assert.equal(snap.count + cut.length, 5);
+  assert.equal(w.co._strikes.size, 0);
+  // a page with a 10% limit signs what a 9% coordinator priced
+  for (const [k, t] of tokens.slice(1).entries()) {
+    const v = w.co.orderView(t);
+    if (v.phase !== 'sign') continue;
+    const n = w.notes[k], T = pageTrade(w);
+    const floor = T.marginalOut('buy', BigInt(n.value) - v.round.fee, v.round.reserveA, v.round.reserveB) * 9000n / 10000n;
+    await T.signOrder({ walletPriv: WALLETS[k], note: n, round: v.round, minOut: floor, now: w.clock.chainSecs, checkPool: false });
+  }
+});
+
+test('IMD 3 (P2): a "done" naming a transaction without this page\'s note, with the note unspent, is not called settled', async () => {
+  const w = world({ values: V4 });
+  await w.co.tick();
+  const T0 = pageTrade(w); T0.nullifierSpent = async () => false; T0.orderLanded = async () => ({ landed: false });
+  const p = batchSwap({ url: 'http://co', side: 'buy', trade: T0, checkPool: false, walletPriv: WALLETS[0], note: w.notes[0],
+    fetchImpl: async (url, init) => (/\/order/.test(url) && w.co._state()?.signed?.size ? { status: 200, ok: true, json: async () => ({ phase: 'done', result: { status: 'settled', txHash: '0x' + '99'.repeat(32) } }) } : fetchFor(w.co)(url, init)),
+    pollMs: 2, chainNow: async () => w.clock.chainSecs, maxWaitMs: 20_000, onState: (st) => { if (st.step === 'waiting out the deadline') w.clock.chainSecs += 3000; } });
+  for (let k = 0; k < 100 && w.co.publicView().count === 0; k++) await sleep(5);
+  for (const i of [1, 2, 3]) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: w.co.publicView().roundId }));
+  w.clock.ms += 61_000; await w.co.tick();
+  const r = await p;
+  assert.equal(r.status, 'out'); assert.match(r.why, /not spent/);
+});
+
+test('IMD 4 (P3): one failed spent-read while resolving a send that landed strikes nobody; the next tick records it', async () => {
+  const w = world({ values: V4 });
+  const tokens = await toSign(w);
+  await signAll(w, tokens, [0, 1, 2, 3]);
+  let first;
+  w.state.relay = async (job) => { first = job; return { status: 'failed', error: 'proving timed out' }; };
+  await w.co.tick();
+  const tx = land(w, first);
+  await signAll(w, tokens, [0, 1, 2, 3]);
+  w.state.relay = async () => assert.fail('must not send again');
+  let calls = 0;
+  w.state.hooks.spent = async () => { if (++calls === 5) throw new Error('429 rate limited'); }; // the first read inside resolveLanded
+  await w.co.tick();
+  assert.equal(w.co._strikes.size, 0, 'nobody struck on a failed read');
+  for (const t of tokens) assert.notEqual(w.co.orderView(t).phase, 'out');
+  w.state.hooks.spent = null;
+  for (let k = 0; k < 4 && !w.co.orderView(tokens[0]).result; k++) { w.clock.ms += 2000; await w.co.tick(); if (w.co.publicView().phase === 'sign') await signAll(w, tokens, [0, 1, 2, 3]); }
+  for (const t of tokens) assert.equal(w.co.orderView(t).result?.txHash, tx);
+  assert.equal(w.co._strikes.size, 0);
+  assert.equal(w.co._history().length, 1);
+});
+
+test('IMD 5 (P5): a lost /join answer is retried and gets the same token back; the page signs and nobody is struck', async () => {
+  const w = world({ values: V4 });
+  await w.co.tick();
+  // the coordinator stores the ticket, then the answer is lost
+  const base = fetchFor(w.co); let lost = 1;
+  const fetchImpl = async (url, init) => { const r = await base(url, init); if (/\/join$/.test(url) && lost) { lost--; throw new TypeError('fetch failed'); } return r; };
+  const p = batchSwap({ url: 'http://co', side: 'buy', trade: pageTrade(w), checkPool: false, walletPriv: WALLETS[2], note: w.notes[2], fetchImpl, pollMs: 2, chainNow: async () => w.clock.chainSecs, maxWaitMs: 20_000 });
+  const others = [0, 1, 3].map((i) => batchSwap({ url: 'http://co', side: 'buy', trade: pageTrade(w), checkPool: false, walletPriv: WALLETS[i], note: w.notes[i], fetchImpl: base, pollMs: 2, chainNow: async () => w.clock.chainSecs, maxWaitMs: 20_000 }));
+  const res = await drive(w, [p, ...others], { stepMs: 2000 });
+  assert.deepEqual(res.map((r) => r.status), ['settled', 'settled', 'settled', 'settled'], JSON.stringify(res.map((r) => r.why)));
+  assert.equal(w.co._strikes.size, 0);
+  // directly: the same ticket twice is one ticket and one token
+  const w2 = world({ values: V4 });
+  await w2.co.tick();
+  const tk = w2.T.orderTicket({ note: w2.notes[0], roundId: w2.co.publicView().roundId });
+  const a = await w2.co.join(tk), b = await w2.co.join(tk);
+  assert.equal(a.token, b.token);
+  assert.equal(w2.co.publicView().count, 1);
 });

@@ -38,4 +38,6 @@
 /contracts/tools/guest-exec/target/
 /contracts/deployments/*
 !/contracts/deployments/README.md
+# the WITNESS airdrop tree: the same file the site serves as witness-airdrop.json; WitnessAirdropTree.t.sol pins it
+!/contracts/deployments/witness-airdrop-15pct.json
 .DS_Store

@@ -7,7 +7,7 @@
 //   RPC=<mainnet rpc> RELAY=https://api.tacit.finance ORIGINS=https://witness.mylesdaughtry.com node mint/coordinator-server.mjs
 //
 // Env: PORT (8790), BIND (127.0.0.1; put a TLS proxy in front), POOL, MIN_ORDERS (4), MAX_ORDERS (32), JOIN_MS (120000),
-// SIGN_MS (45000), RATE_GET / RATE_POST / RATE_JOIN (per address a minute), MAX_PER_SOURCE / MAX_PER_KEY (notes per address /
+// SIGN_MS (45000), MAX_IMPACT_BPS (1200: a round's price impact cap; keep it under the page's 1500), RATE_GET / RATE_POST / RATE_JOIN (per address a minute), MAX_PER_SOURCE / MAX_PER_KEY (notes per address /
 // per key in a round, 4), ORIGINS (comma list allowed by CORS), SIDES (buy,sell), TRUST_PROXY (1 behind a proxy that sets
 // x-forwarded-for).
 //
@@ -32,7 +32,8 @@ const chain = makeChain({ rpc: env.RPC });
 const records = makePoolRecords({ pool: POOL, chain });
 const trade = makeWitnessTrade({ pool: POOL, rpc: env.RPC, relayBase: env.RELAY, bindChainId: 1 });
 const opts = { minOrders: Number(env.MIN_ORDERS || 4), maxOrders: Number(env.MAX_ORDERS || 32), joinMs: Number(env.JOIN_MS || 120_000), signMs: Number(env.SIGN_MS || 45_000),
-  maxTicketsPerSource: Number(env.MAX_PER_SOURCE || 4), maxTicketsPerOwner: Number(env.MAX_PER_KEY || 4) };
+  maxTicketsPerSource: Number(env.MAX_PER_SOURCE || 4), maxTicketsPerOwner: Number(env.MAX_PER_KEY || 4),
+  maxImpactBps: Number(env.MAX_IMPACT_BPS || 1200) };
 const coords = Object.fromEntries((env.SIDES || 'buy,sell').split(',').map((side) => [side, makeCoordinator({ trade, records, chain, side, ...opts,
   log: (m) => console.log(`[${new Date().toISOString()}] ${side}: ${m}`) })]));
 

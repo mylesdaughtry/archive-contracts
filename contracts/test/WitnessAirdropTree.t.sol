@@ -9,12 +9,16 @@ import {MerkleProofLib} from "solady/utils/MerkleProofLib.sol";
 /// 8-decimal, non-zero, index-unique and sum to exactly AIRDROP_TOTAL. The curve is deployed and immutable, so
 /// this cannot change anything onchain; it proves the root it already holds commits to the right tree.
 ///
-/// The tree file (deployments/witness-airdrop-15pct.json) is kept out of the public repo, so the tests skip
-/// when it is absent instead of failing a clean clone.
+/// The tree file (deployments/witness-airdrop-15pct.json, the same file the site serves as witness-airdrop.json) is
+/// committed, and its sha256 is pinned below, so a clean clone checks exactly this tree. A missing tree FAILS; set
+/// AIRDROP_TREE_OPTIONAL=true only to run the rest of the suite without it. test_fork_deployed_curve_holds_this_root
+/// reads the deployed curve (MAINNET_RPC_URL) so the constants here are the chain's, not just typed in.
 contract WitnessAirdropTreeTest is Test {
     bytes32 constant ROOT = 0x955abdaadfada1b60d5fcaef5c9b39d54cbef50f6d1f719401eddc62ce1851ca; // mainnet AIRDROP_ROOT
     uint256 constant AIRDROP_TOTAL = 3_150_000e8;
     string constant TREE = "deployments/witness-airdrop-15pct.json";
+    bytes32 constant TREE_SHA256 = 0x2cfe54acf0397e8ed74813da37c696f5d3afcabcbe6854a21b0a66968b9a632e;
+    address constant CURVE = 0x1591280011DE4E03Fd4780e0FBb13cF30F9224bc; // WitnessCurve on mainnet
 
     struct Leaf {
         uint256 index;
@@ -23,8 +27,12 @@ contract WitnessAirdropTreeTest is Test {
     }
 
     function _load() internal returns (Leaf[] memory leaves, string memory json) {
-        if (!vm.exists(TREE)) vm.skip(true);
+        if (!vm.exists(TREE)) {
+            if (vm.envOr("AIRDROP_TREE_OPTIONAL", false)) vm.skip(true);
+            revert("the airdrop tree file is missing (set AIRDROP_TREE_OPTIONAL=true to skip on purpose)");
+        }
         json = vm.readFile(TREE);
+        assertEq(sha256(bytes(json)), TREE_SHA256, "the tree file is not the pinned one");
         uint256 n = vm.parseJsonUint(json, ".walletCount");
         leaves = new Leaf[](n);
         for (uint256 i; i < n; i++) {
@@ -62,6 +70,7 @@ contract WitnessAirdropTreeTest is Test {
         bytes32[] memory layer = new bytes32[](n);
         for (uint256 i; i < n; i++) {
             assertEq(leaves[i].index, i, "claims are not in index order");
+            assertTrue(leaves[i].wallet != address(0), "a leaf for the zero address");
             layer[i] = _leafHash(leaves[i]);
         }
         while (n > 1) {
@@ -94,4 +103,20 @@ contract WitnessAirdropTreeTest is Test {
             assertTrue(MerkleProofLib.verify(proof, ROOT, _leafHash(leaves[i])), "a published proof fails");
         }
     }
+
+    /// The constants above are the deployed curve's own: its immutable AIRDROP_ROOT and AIRDROP_TOTAL, read on a
+    /// mainnet fork. Skips without MAINNET_RPC_URL.
+    function test_fork_deployed_curve_holds_this_root() public {
+        string memory rpc = vm.envOr("MAINNET_RPC_URL", string(""));
+        if (bytes(rpc).length == 0) vm.skip(true);
+        vm.createSelectFork(rpc);
+        assertGt(CURVE.code.length, 0, "no curve at the address");
+        assertEq(IAirdropCurve(CURVE).AIRDROP_ROOT(), ROOT, "the deployed AIRDROP_ROOT differs");
+        assertEq(IAirdropCurve(CURVE).AIRDROP_TOTAL(), AIRDROP_TOTAL, "the deployed AIRDROP_TOTAL differs");
+    }
+}
+
+interface IAirdropCurve {
+    function AIRDROP_ROOT() external view returns (bytes32);
+    function AIRDROP_TOTAL() external view returns (uint256);
 }

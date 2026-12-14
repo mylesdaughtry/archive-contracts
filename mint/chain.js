@@ -139,6 +139,7 @@ const ERRORS = {
   [sel('NothingToClaim()')]: 'there is nothing here for this wallet', [sel('AlreadyDone()')]: 'this was already done',
   [sel('ZeroValue()')]: 'the amount is zero', [sel('NotArtist()')]: 'only the artist can do this',
   [sel('NotWithdrawn()')]: 'the raise has not been withdrawn yet', [sel('TransferFailed()')]: 'a transfer failed',
+  [sel('PoolRetired()')]: 'the pool this sale seeds has been retired, so the sale takes no more buys',
   [sel('SaleClosed()')]: 'the sale is closed', [sel('WrongPayment()')]: 'the payment is not the price', [sel('SoldOut()')]: 'sold out',
   [sel('NotHolder()')]: 'not your ticket', [sel('NotYourPiece()')]: 'this wallet does not hold the ticket for this piece',
   [sel('SoldOut()')]: 'sold out', [sel('BadCollateral()')]: 'the backing is not enough LP shares',
