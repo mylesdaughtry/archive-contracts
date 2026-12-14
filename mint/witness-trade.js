@@ -897,6 +897,10 @@ export function makeWitnessTrade({ chainId = 1, pool: poolAddress, relayBase, rp
       const owner = pool.nkToOwner(k.nk);
       const leaf = pool.leaf(rec.asset, rec.cx, rec.cy, owner);
       if (lc(leaf) !== lc(rec.leaf)) return null;
+      // the leaf binds the commitment, not the value: the record's value must be the one the commitment opens to
+      // under this wallet's blinding (a stale or edited record is not counted at a value its note does not hold)
+      const c = pool.commitXY(BigInt(rec.value), k.blindingHex);
+      if (lc(c.cx) !== lc(rec.cx) || lc(c.cy) !== lc(rec.cy)) return null;
       return noteOut({ value: rec.value, blinding: k.blindingHex, secret: k.nk, asset: rec.asset, owner, cx: rec.cx, cy: rec.cy }, leaf);
     } catch { return null; }
   }

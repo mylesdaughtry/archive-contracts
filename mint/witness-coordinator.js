@@ -104,19 +104,28 @@ export function makeCoordinator({
   const chainNow = async () => Number(BigInt((await chain.call('eth_getBlockByNumber', ['latest', false])).timestamp));
   const headBlock = async () => Number(BigInt(await chain.call('eth_blockNumber', [])));
   const strikeKey = (kind, v) => `${kind}:${lc(v)}`;
+  // each strike is kept on its ticket with the pass it was given for (see unstrike)
   function strike(t, why) {
-    t.struck = [...(t.struck || []), ...[strikeKey('owner', t.owner), ...(t.source ? [strikeKey('source', t.source)] : [])]];
-    for (const k of [strikeKey('owner', t.owner), ...(t.source ? [strikeKey('source', t.source)] : [])]) addStrike(k);
+    const ks = [strikeKey('owner', t.owner), ...(t.source ? [strikeKey('source', t.source)] : [])];
+    const pass = round ? round.pass : 0;
+    t.struck = [...(t.struck || []), ...ks.map((k) => ({ k, pass }))];
+    for (const k of ks) addStrike(k);
     capMap(strikes);
     log(`strike for ${t.owner.slice(0, 10)}${t.source ? ' (' + t.source + ')' : ''}: ${why}`);
   }
   // a strike count that lapses: a network address changes hands, and a ban must not outlive the abuse
   const strikeCount = (k) => { const v = strikes.get(k); if (v == null) return 0; if (typeof v === 'number') return v; if (now() - v.at > strikeTtlMs) { strikes.delete(k); return 0; } return v.n; };
   function addStrike(k) { strikes.set(k, { n: strikeCount(k) + 1, at: now() }); capMap(strikes); }
-  // a strike given in error (the order it was for turned out to have settled) is taken back
-  function unstrike(t) {
-    for (const k of t.struck || []) { const n = strikeCount(k); if (n <= 1) strikes.delete(k); else strikes.set(k, { n: n - 1, at: strikes.get(k).at }); }
-    t.struck = [];
+  // a strike given in error is taken back: when an order signed in pass P lands, strikes for passes after P were given
+  // while that order was already signed and on its way (its note could not be in those passes). Strikes for P or an
+  // earlier pass stand: a note that stalled pass 1, rejoined and settled in pass 2 keeps the strike for pass 1
+  function unstrike(t, settledPass) {
+    const keep = [];
+    for (const e of t.struck || []) {
+      if (!(e.pass > settledPass)) { keep.push(e); continue; }
+      const n = strikeCount(e.k); if (n <= 1) strikes.delete(e.k); else strikes.set(e.k, { n: n - 1, at: strikes.get(e.k).at });
+    }
+    t.struck = keep;
   }
   // tickets with an order in a send that has not been resolved yet: never dropped (that order may still land). A send
   // is resolved when it lands, or when the chain is past its deadline without it (checkAttempts closes it then)
@@ -510,7 +519,7 @@ export function makeCoordinator({
     const toks = ts.flatMap((t) => [t.token, ...(t.oldTokens || [])]);
     history.unshift({ id: rd.id, result: { status: 'settled', txHash, count: a.count, pass: a.pass, ...(why ? { note: why } : {}) }, tokens: toks });
     history = history.slice(0, 50);
-    for (const t of ts) { if (rd.tickets.get(lc(t.leaf)) === t) rd.tickets.delete(lc(t.leaf)); gone.delete(t.token); for (const o of t.oldTokens || []) gone.delete(o); unstrike(t); }
+    for (const t of ts) { if (rd.tickets.get(lc(t.leaf)) === t) rd.tickets.delete(lc(t.leaf)); gone.delete(t.token); for (const o of t.oldTokens || []) gone.delete(o); unstrike(t, a.pass); }
     log(`round ${rd.id.slice(0, 10)} pass ${a.pass}: ${ts.length} orders settled${txHash ? ' in ' + txHash : ''}${why ? ' (' + why + ')' : ''}`);
   }
 

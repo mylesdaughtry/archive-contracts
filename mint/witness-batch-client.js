@@ -80,7 +80,7 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
   let joinPool = null;
   // the page's own relay quote per order, for a batch of feeOrders: the round's fee may be at most 1.5x it. Re-read
   // each time; a failed read keeps the last good quote, and with none this throws (the caller does not join or sign).
-  let ownFee = null, quoteFails = 0, signQuoteFails = 0;
+  let ownFee = null, quoteFails = 0, signQuoteFails = 0, signReadFails = 0;
   const feeCap = async (at = joinPool) => {
     try { ownFee = BigInt((await trade.quoteRelayFees({ orders: feeOrders, side, bufferBps: 5000, ...(side === 'sell' && at ? { reserves: at } : {}) })).orderFee); }
     catch (e) { if (ownFee == null) throw e; }
@@ -249,7 +249,7 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
   // 2. sign each pass the coordinator prices; 3. wait for the result
   for (;;) {
     // (out of time: leave either way, so the coordinator never prices this note into a pass it will not sign)
-    if (await overdue()) { if (!outs.size) await getOut().catch(() => {}); else await post('/leave', { token }).catch(() => {}); return afterSigning('timeout'); }
+    if (await overdue()) { if (!outs.size) await getOut().catch(() => {}); else await post('/leave', { token }).catch(() => {}); return await afterSigning('timeout'); }
     let v;
     try { v = await get('/order', { 'x-order-token': token }); }
     // no answer (unreachable, 429, 5xx, a body that is not one): keep asking until the page's own time is up, then
@@ -265,7 +265,7 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
       const again = sent.get(vPass);
       if (again) {
         try { await post('/sign', { token, order: again }); lastPass = Math.max(lastPass, vPass); }
-        catch (e) { if (!(e.status == null || e.status === 429 || e.status >= 500) && !/another pass|not waiting for signatures|try again in a moment/.test(e.message)) return afterSigning(e.message); }
+        catch (e) { if (!(e.status == null || e.status === 429 || e.status >= 500) && !/another pass|not waiting for signatures|try again in a moment/.test(e.message)) { await getOut().catch(() => {}); return await afterSigning(e.message); } }
         await wait(pollMs, signal); continue;
       }
       let round, s, joinBinds = false;
@@ -285,14 +285,22 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
         joinBinds = atJoin > atRound;
         if (minOut != null && BigInt(minOut) > floor) { floor = BigInt(minOut); joinBinds = false; }
         s = await trade.signOrder({ walletPriv, note, round, minOut: floor, maxFee, now: await clock(), maxFeeBps, checkPool });
+        signReadFails = 0;
       }
       catch (e) {
         let m = String(e.message || e);
-        if (!m.startsWith('order:') || /not the pool's right now/.test(m)) { await wait(pollMs, signal); continue; } // an RPC hiccup, a field it can't read, or the pool moved (the coordinator re-prices)
+        // the pool moved, or this page's node lags it: wait (the coordinator re-prices; a lagging node catches up)
+        if (/not the pool's right now/.test(m)) { await wait(pollMs, signal); continue; }
+        // a read that failed (the page's RPC down or rate limited, the relay's quote, a field it can't read): asked again,
+        // and after three in a row the page declines (free) rather than wait out signMs and be struck
+        if (!m.startsWith('order:')) {
+          if (++signReadFails < 3) { await wait(pollMs, signal); continue; }
+          m = `order: could not read the pool to check this round (${m}); nothing was signed`;
+        }
         if (joinBinds && /below your minimum/.test(m)) m = `order: the price is more than ${maxImpactBps / 100}% worse than when you joined (the round's size and any move since); nothing was signed for this round. Check the price and try again`;
         // this page won't sign that round (past the minimum, a bad price, fee or deadline): decline, no penalty, and stop
         await getOut().catch(() => {});
-        return afterSigning(m);
+        return await afterSigning(m);
       }
       sent.set(Number(round.pass), s.order);
       outs.set(Number(round.pass), s.outNote);
@@ -307,7 +315,8 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
         // no answer (the network, or a busy server): the order may have been taken; keep watching, and sign again if
         // the coordinator shows this pass unsigned. Only a definite refusal ends it.
         if (e.status == null || e.status === 429 || e.status >= 500) { await wait(pollMs, signal); continue; }
-        if (!/another pass|not waiting for signatures|try again in a moment/.test(e.message)) return afterSigning(e.message);
+        // a definite refusal: this page will not get the order in, so leave (the ticket would be struck at signBy)
+        if (!/another pass|not waiting for signatures|try again in a moment/.test(e.message)) { await getOut().catch(() => {}); return await afterSigning(e.message); }
       }
     } else if (v.phase === 'done') {
       // the batch that landed may be an earlier pass than the last one signed: look for each candidate note
@@ -330,12 +339,12 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
       // that out (afterSigning keeps reading the note) before calling it untouched
       let spent = null;
       try { spent = await trade.nullifierSpent(nullifier); } catch { spent = null; }
-      if (spent !== true) return afterSigning(spent === false ? 'the coordinator says the round settled, but this note is not spent' : 'the coordinator says the round settled, but this page could not read the note to confirm it');
+      if (spent !== true) return await afterSigning(spent === false ? 'the coordinator says the round settled, but this note is not spent' : 'the coordinator says the round settled, but this page could not read the note to confirm it');
       onState({ step: 'settled', txHash });
       return { status: 'settled', txHash, outNote: outs.get(lastPass) ?? null, outNotes: candidates(), landed: null, why: 'refresh the balance to find the note' };
     } else if (v.phase === 'out' || v.phase === 'unknown') {
       // (a restarted coordinator, or a ticket dropped while an order of ours was out: afterSigning waits out the deadline)
-      return afterSigning(v.why || 'the coordinator no longer has this order');
+      return await afterSigning(v.why || 'the coordinator no longer has this order');
     } else onState({ step: v.standby ? 'standby' : v.phase === 'send' ? 'sending' : 'waiting for the round', count: v.count });
     await wait(pollMs, signal);
   }

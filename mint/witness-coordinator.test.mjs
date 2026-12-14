@@ -2518,3 +2518,75 @@ test('AUD page P4: a lastSigned deadline far in the future is capped at 30 minut
   assert.equal(r.status, 'out');
   assert.ok(reads < 200, `waited ${reads} reads`);
 });
+
+test('IMD6 1: a note that stalls pass 1, rejoins and settles in pass 2 keeps its strike (only strikes after the settled pass are taken back)', async () => {
+  const w = world({ values: V4, co: { minOrders: 4 } });
+  const tokens = await toSign(w);
+  await signAll(w, tokens.slice(1), [1, 2, 3]);
+  w.clock.ms += 31_000; await w.co.tick(); // note 0 did not sign: struck, dropped; 3 left, back to join
+  const o0 = 'owner:' + lc(w.notes[0].owner), s0 = 'source:10.0.0.0';
+  assert.equal(w.co._strikeCount(o0), 1); assert.equal(w.co._strikeCount(s0), 1);
+  assert.equal(w.co.publicView().phase, 'join');
+  const rid = w.co.publicView().roundId;
+  const tok0 = (await w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid }), { source: '10.0.0.9' })).token; // back, from another network
+  w.clock.ms += 61_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'sign'); assert.equal(w.co.publicView().pass, 2);
+  await signAll(w, [tok0, ...tokens.slice(1)], [0, 1, 2, 3]);
+  await w.co.tick();
+  assert.equal(w.co.orderView(tok0).phase, 'done', 'pass 2 settled');
+  assert.equal(w.co._strikeCount(o0), 1, 'the key keeps the strike for stalling pass 1');
+  assert.equal(w.co._strikeCount(s0), 1, 'and so does the network it stalled from');
+});
+
+test('IMD6 6: a definite /sign refusal makes the page leave (no strike); Leave pressed while it waits out the deadline still resolves', async () => {
+  const w = world({ values: V4 });
+  await w.co.tick();
+  const base = fetchFor(w.co), ctl = new AbortController();
+  let leaves = 0, refused = 0;
+  const f0 = async (url, init = {}) => {
+    if (/\/sign$/.test(url)) { refused++; return { status: 400, ok: false, json: async () => ({ error: 'order: the output signature did not check' }) }; }
+    if (/\/leave$/.test(url)) leaves++;
+    return base(url, init);
+  };
+  const p0 = pageOf(w, 0, { fetchImpl: f0, signal: ctl.signal });
+  const others = [1, 2, 3].map((i) => pageOf(w, i));
+  for (let k = 0; k < 400 && w.co.publicView().count < 4; k++) await sleep(5);
+  w.clock.ms += 61_000; await w.co.tick();
+  for (let k = 0; k < 1000 && !leaves; k++) await sleep(5);
+  assert.equal(refused, 1); assert.ok(leaves >= 1, 'the refused page left');
+  ctl.abort();
+  const r0 = await p0; // resolves (not "stopped")
+  assert.equal(r0.status, 'out', JSON.stringify(r0));
+  const res = await drive(w, others);
+  assert.deepEqual(res.map((r) => r.status), ['settled', 'settled', 'settled'], JSON.stringify(res.map((r) => r.why)));
+  assert.equal(w.co._strikeCount('owner:' + lc(w.notes[0].owner)), 0, 'not struck');
+});
+
+test('IMD6 7: a page whose pool read keeps failing at signing declines after three tries (free) instead of being struck', async () => {
+  const w = world({ values: V4 });
+  await w.co.tick();
+  const t0 = pageTrade(w);
+  let calls = 0;
+  t0.signOrder = async () => { calls++; throw new Error('rpc: 503 Service Unavailable'); };
+  const p0 = pageOf(w, 0, { trade: t0 });
+  const others = [1, 2, 3].map((i) => pageOf(w, i));
+  const res = await drive(w, [p0, ...others], { stepMs: 5_000, rounds: 80 }); // (a real page has signMs for its three tries)
+  assert.equal(calls, 3);
+  assert.equal(res[0].status, 'out'); assert.match(res[0].why, /could not read the pool/);
+  assert.deepEqual(res.slice(1).map((r) => r.status), ['settled', 'settled', 'settled'], JSON.stringify(res.map((r) => r.why)));
+  assert.equal(w.co._strikes.size, 0, 'nobody struck');
+});
+
+test('IMD6 14: a kept record whose value is not what its commitment opens to is not counted', async () => {
+  const w = world({ values: V4 });
+  const tokens = await toSign(w);
+  const signed = await signAll(w, tokens, [0, 1, 2, 3]);
+  const o = signed[0].outNote;
+  const rec = { anchor: w.T.noteAnchor(w.notes[0]), asset: o.asset, value: String(o.value), cx: o.cx, cy: o.cy, leaf: o.leaf };
+  assert.ok(w.T.keptNote(WALLETS[0], rec), 'the genuine record');
+  const bad = { ...rec, value: String(BigInt(o.value) * 9n) };
+  assert.equal(w.T.keptNote(WALLETS[0], bad), null, 'an edited value');
+  const events = [{ leaf: o.leaf, leafIndex: 7, memo: '0x' + 'ab'.repeat(169), block: 300 }];
+  const h = await w.T.witBalance({ walletPriv: WALLETS[0], events, spent: async () => false, kept: [bad] });
+  assert.equal(h.wit.notes.length + h.eth.notes.length, 0);
+});

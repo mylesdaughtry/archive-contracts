@@ -697,6 +697,23 @@ all confirmed: 1 high, 15 medium, 14 low, 4 info). All fixed, each with a regres
 - The signed pool read is bound as u64 (the pool's width), and a withdraw mark of a join still being checked is never
   the one a flood of marks evicts.
 
+IMD review of 6b50f8c (job 5b9cdddf, 2026-12-14: 3 medium, 11 low; none can move or lose funds). Fixed before launch:
+- Each strike records the pass it was given for. When an order signed in pass P lands, only strikes for passes after
+  P are taken back (given while that order was already on its way). A note that stalls pass 1, rejoins and settles in
+  pass 2 keeps its strike, on its key and on the network it stalled from.
+- A page whose /sign gets a definite refusal leaves the round before waiting out its deadline, and Leave pressed
+  during that wait takes the Leave path (a status, a /leave) instead of failing.
+- A page whose reads fail at signing (its RPC, the quote, a field it can't read) declines after three in a row
+  (free), not struck at signBy. A lagging node ("not the pool's right now") is still waited out.
+- A kept round output is counted only if its value is what its commitment opens to under the wallet's blinding.
+Accepted for launch, to revisit if seen live (a coordinator restart clears strikes, bans and tokens): the shared
+proof-check budget (probes and withdraws share it with new joins), per-token rate buckets outliving their ticket,
+the per-address join limit shared by probes and withdraws, a late landing found outside send() not ending the
+round, the stale-page window (10 minutes) and its sweep before sends are closed, a decline's network strike not
+taken back on a late landing, a concurrent join copy refused after the first joined, a cross-round orphan landing
+not clearing the open round's tickets, later small tickets displacing an earlier one at the size cap, and
+TRUSTED_PROXIES entries matched as exact strings.
+
 Ask Tacit before launch: how its settle service prices a swap fee (ETH and WIT), what happens to a mixed batch
 when one member fails, which proving lane a swap uses, and whether the swap signature can bind the pool id.
 
