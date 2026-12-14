@@ -10,18 +10,25 @@
 // After signing, this waits until the order's deadline has passed before giving up, and then checks whether the note
 // was spent (the batch may have landed while the coordinator was unreachable).
 // Protections on the page's side:
-//  - a minimum out on every pass: the note at the pool's marginal price (after its swap fee) less maxImpactBps, so the
-//    page signs any round whose size moves the price by at most maxImpactBps, and none that moves it more. (A minimum
-//    from the note's solo price would refuse ordinary rounds: a round clears at the price of its total.) The
-//    coordinator cuts rounds to a smaller impact than this, so an honest round is never declined for its size. Pass
-//    minOut to add a fixed floor too.
+//  - a minimum out on every pass, the higher of two: the note at the pool's marginal price (after its swap fee) when
+//    the buyer JOINED, less maxImpactBps; and the same at the round's own reserves, less maxImpactBps. The first
+//    bounds the price itself (the round's size plus any move since joining, whoever moved it: a pool pushed between
+//    joining and pricing is refused, not followed); the second bounds the round's own size if the price has risen
+//    since. (A minimum from the note's solo price would refuse ordinary rounds: a round clears at the price of its
+//    total.) The coordinator keeps rounds to a smaller impact, so an honest round in a still market is never declined
+//    for its size; a market that moves more than the slack between the two limits means a free decline. Pass minOut
+//    to add a fixed floor too.
 //  - the round's fee checked against the page's OWN relay quote, for a batch of feeOrders (the page's number, not the
 //    coordinator's), before joining and again before every signature: at most 1.5x the quote (re-read each time; a
-//    failed read keeps the last good one, and with none the page neither joins nor signs).
+//    failed read keeps the last good one, and with none the page neither joins nor signs). A sell's quote is in WIT
+//    at the pool's price: it is taken at the pool as it was when the buyer joined.
 //  - the round checked against the live pool before signing, and the note each pass would make handed to
 //    onState({ step: 'signing', outNote }) BEFORE the order is sent, so the page can keep it whatever happens next.
-//  - 'settled' only when the named transaction holds this page's note or the note is spent; otherwise the deadline is
-//    waited out.
+//  - 'settled' only when the named transaction holds this page's note or the note reads spent; anything else
+//    (unspent, or a read that failed) waits out the deadline. Once anything is signed, nothing the coordinator sends
+//    (an answer of the wrong shape included) ends the wait early.
+//  - cut from a round for its size ("join the next round") before signing anything: the page rejoins by itself,
+//    keeping the price from when it first joined.
 
 const json = (v) => JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? x.toString() : x));
 const big = (r) => r && Object.fromEntries(Object.entries(r).map(([k, v]) => [k, ['reserveA', 'reserveB', 'priceNum', 'priceDen', 'total', 'fee', 'deadline', 'amountIn'].includes(k) ? BigInt(v) : v]));
@@ -52,43 +59,27 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
   let token = null;
   // the note's nullifier: what tells whether a batch spent it (a note from a deposit doesn't carry one yet)
   const nullifier = note.nullifier ?? trade.pool.nativeNu(note.owner, note.secret, note.leaf ?? trade.pool.leaf(note.asset, note.cx, note.cy, note.owner));
-  const outs = new Map(); // pass → the note that pass's order makes
+  const outs = new Map(); // pass → the note that pass's order makes (null: signed by an earlier copy of this page)
   const memos = new Map(); // pass → the memo this page sealed for it
+  const isObj = (v) => v != null && typeof v === 'object' && !Array.isArray(v);
+  // the pool when the buyer first joined (kept through rejoins): every pass must give at least the note's worth there,
+  // less maxImpactBps, and a sell's fee quote is priced there
+  let joinPool = null;
   // the page's own relay quote per order, for a batch of feeOrders: the round's fee may be at most 1.5x it. Re-read
   // each time; a failed read keeps the last good quote, and with none this throws (the caller does not join or sign).
   let ownFee = null, quoteFails = 0;
   const feeCap = async () => {
-    try { ownFee = BigInt((await trade.quoteRelayFees({ orders: feeOrders, side, bufferBps: 5000 })).orderFee); }
+    try { ownFee = BigInt((await trade.quoteRelayFees({ orders: feeOrders, side, bufferBps: 5000, ...(side === 'sell' && joinPool ? { reserves: joinPool } : {}) })).orderFee); }
     catch (e) { if (ownFee == null) throw e; }
     return ownFee * 3n / 2n;
   };
-  try {
-  // 1. join an open round
-  while (!token) {
-    if (Date.now() > until) return { status: 'timeout' };
-    const v = await get('/round');
-    if (v.phase === 'join') {
-      const fee = BigInt(v.fee), value = BigInt(note.value);
-      if (fee * 10000n > value * BigInt(maxFeeBps)) return { status: 'out', why: `the round's fee is more than ${maxFeeBps / 100}% of this note: swap it alone` };
-      // the fee against the page's own quote (the coordinator could set it anywhere under the 10% cap)
-      let cap;
-      try { cap = await feeCap(); quoteFails = 0; }
-      catch (e) {
-        if (++quoteFails >= 3) return { status: 'out', why: `could not read the relay's quote to check the round's fee (${e.message}): try again, or swap it alone` };
-        await wait(pollMs, signal); continue;
-      }
-      if (fee > cap) return { status: 'out', why: `the round's fee (${fee}) is more than 1.5x the relay's quote (${ownFee}): swap it alone` };
-      try { token = (await post('/join', { ticket: trade.orderTicket({ note, roundId: v.roundId }) })).token; onState({ step: 'joined', roundId: v.roundId, count: v.count + 1, fee: BigInt(v.fee) }); }
-      catch (e) { if (!TRANSIENT.test(e.message)) return { status: 'out', why: e.message }; }
-    } else onState({ step: 'waiting for the next round', phase: v.phase });
-    if (!token) await wait(pollMs, signal);
-  }
+  // the minimum this note takes at reserves r: its worth at r's marginal price, less maxImpactBps
+  const worthAt = (net, r) => (net > 0n ? trade.marginalOut(side, net, BigInt(r.reserveA), BigInt(r.reserveB)) * BigInt(10000 - maxImpactBps) / 10000n : 0n);
 
-  // 2. sign each pass the coordinator prices; 3. wait for the result
   let lastPass = 0, lastDeadline = 0; // the latest deadline signed (chain seconds): the batch can land until then
   // give up only once the wait is over AND (nothing was signed, or the chain is 5 minutes past every signed deadline)
   const overdue = async () => Date.now() > until && (!outs.size || (await clock()) > lastDeadline + 300);
-  // once anything is signed, the batch can land until its deadline: never give up before then, and check the note after
+  const candidates = () => [...outs.values()].filter(Boolean);
   // once anything is signed, an order of ours can land until the last signed deadline: whatever the coordinator says,
   // wait that out (watching the note, which answers early if it is spent) before calling the note untouched
   const afterSigning = async (why) => {
@@ -101,30 +92,86 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
       onState({ step: 'waiting out the deadline', deadline: lastDeadline });
       await wait(pollMs * 3, signal);
     }
-    if (spent) return { status: 'settled', txHash: null, outNote: outs.get(lastPass) ?? null, outNotes: [...outs.values()], landed: null, why: 'the note was spent by the batch: refresh the balance' };
+    if (spent) return { status: 'settled', txHash: null, outNote: outs.get(lastPass) ?? null, outNotes: candidates(), landed: null, why: 'the note was spent by the batch: refresh the balance' };
     return { status: why === 'timeout' ? 'timeout' : 'out', why, ...(spent == null ? { unsure: true } : {}) };
   };
+
+  try {
+  for (;;) { // (a page cut from a round for its size before signing comes back here and joins the next one)
+  // 1. join an open round
+  let probed = false;
+  while (!token) {
+    if (Date.now() > until) return { status: 'timeout' };
+    const v = await get('/round');
+    // a round taking orders; or, once, a round being priced, signed or sent: a page reloaded mid-round gets its note's
+    // token back (the coordinator answers a ticket already in the round in any phase), and with it any order it signed
+    const probe = isObj(v) && !probed && ['pricing', 'sign', 'send'].includes(v.phase);
+    if (probe) probed = true;
+    if (isObj(v) && (v.phase === 'join' || probe)) {
+      const fee = BigInt(v.fee), value = BigInt(note.value);
+      if (fee * 10000n > value * BigInt(maxFeeBps)) return { status: 'out', why: `the round's fee is more than ${maxFeeBps / 100}% of this note: swap it alone` };
+      // the pool now (the price this buyer joins at), then the fee against the page's own quote (the coordinator could
+      // set it anywhere under the 10% cap)
+      let cap;
+      try {
+        if (!joinPool) {
+          const p = await trade.readPool();
+          if (!p || !(BigInt(p.reserveA) > 0n && BigInt(p.reserveB) > 0n)) throw new Error('the pool has no liquidity');
+          joinPool = { reserveA: BigInt(p.reserveA), reserveB: BigInt(p.reserveB) };
+        }
+        cap = await feeCap(); quoteFails = 0;
+      } catch (e) {
+        if (++quoteFails >= 3) return { status: 'out', why: `could not read the relay's quote or the pool to check the round (${e.message}): try again, or swap it alone` };
+        await wait(pollMs, signal); continue;
+      }
+      if (fee > cap) return { status: 'out', why: `the round's fee (${fee}) is more than 1.5x the relay's quote (${ownFee}): swap it alone` };
+      try {
+        const j = await post('/join', { ticket: trade.orderTicket({ note, roundId: v.roundId }) });
+        if (!isObj(j) || typeof j.token !== 'string' || !j.token) throw new Error('the coordinator sent no token; try again in a moment');
+        token = j.token; onState({ step: 'joined', roundId: v.roundId, count: v.count + 1, fee: BigInt(v.fee) });
+      } catch (e) { if (!TRANSIENT.test(e.message) && !probe) return { status: 'out', why: e.message }; }
+    } else onState({ step: 'waiting for the next round', phase: v?.phase });
+    if (!token) await wait(pollMs, signal);
+  }
+
+  // 2. sign each pass the coordinator prices; 3. wait for the result
+  let rejoin = false;
   for (;;) {
     if (await overdue()) { if (!outs.size) await post('/leave', { token }).catch(() => {}); return afterSigning('timeout'); }
     let v;
     try { v = await get('/order', { 'x-order-token': token }); }
     catch (e) { if (outs.size) { await wait(pollMs, signal); continue; } throw e; } // the coordinator is unreachable: keep waiting out the deadline
-    if (v.phase === 'sign' && !v.signed && v.round && Number(v.round.pass) !== lastPass) {
-      const round = big(v.round);
-      let s;
+    // an answer of the wrong shape is no answer: after signing, keep waiting out the deadline
+    if (!isObj(v)) { if (outs.size) { await wait(pollMs, signal); continue; } throw new Error('the coordinator sent an answer this page cannot read'); }
+    if (v.phase === 'sign' && isObj(v.round) && v.signed && !outs.has(Number(v.round.pass))) {
+      // a pass signed for this note by an earlier copy of this page (reloaded, then rejoined with the same note): an
+      // order of ours is out, so wait out its deadline like any other
+      const d = Number(v.round.deadline), pass = Number(v.round.pass);
+      if (Number.isSafeInteger(pass) && Number.isFinite(d)) {
+        outs.set(pass, null); lastPass = Math.max(lastPass, pass);
+        lastDeadline = Math.max(lastDeadline, d > 0 ? d : (await clock()) + 1800); // (unreadable: the longest a deadline can be)
+        onState({ step: 'already signed', pass });
+      }
+    } else if (v.phase === 'sign' && !v.signed && isObj(v.round) && Number(v.round.pass) !== lastPass) {
+      let round, s, joinBinds = false;
       try {
+        round = big(v.round);
         // the fee this pass would sign, against the page's own quote again (a round's fee can change after joining)
         const maxFee = await feeCap();
-        // the minimum: this note at the pool's marginal price, less maxImpactBps (signOrder checks the round's reserves
-        // are the pool's right now, and its price the clearing price of its total), and never under the caller's minOut
+        // the minimum: the note's worth at the price when it joined and at the round's own reserves, each less
+        // maxImpactBps, the higher of the two (signOrder checks the round's reserves are the pool's right now, and its
+        // price the clearing price of its total), and never under the caller's minOut
         const net = BigInt(note.value) - round.fee;
-        let floor = net > 0n ? trade.marginalOut(side, net, round.reserveA, round.reserveB) * BigInt(10000 - maxImpactBps) / 10000n : 0n;
-        if (minOut != null && BigInt(minOut) > floor) floor = BigInt(minOut);
+        const atRound = worthAt(net, round), atJoin = worthAt(net, joinPool);
+        let floor = atJoin > atRound ? atJoin : atRound;
+        joinBinds = atJoin > atRound;
+        if (minOut != null && BigInt(minOut) > floor) { floor = BigInt(minOut); joinBinds = false; }
         s = await trade.signOrder({ walletPriv, note, round, minOut: floor, maxFee, now: await clock(), maxFeeBps, checkPool });
       }
       catch (e) {
-        const m = String(e.message || e);
-        if (!m.startsWith('order:') || /not the pool's right now/.test(m)) { await wait(pollMs, signal); continue; } // an RPC hiccup, or the pool moved (the coordinator re-prices)
+        let m = String(e.message || e);
+        if (!m.startsWith('order:') || /not the pool's right now/.test(m)) { await wait(pollMs, signal); continue; } // an RPC hiccup, a field it can't read, or the pool moved (the coordinator re-prices)
+        if (joinBinds && /below your minimum/.test(m)) m = `order: the price is more than ${maxImpactBps / 100}% worse than when you joined (the round's size and any move since); nothing was signed for this round. Check the price and try again`;
         // this page won't sign that round (past the minimum, a bad price, fee or deadline): decline, no penalty, and stop
         await post('/leave', { token }).catch(() => {});
         return afterSigning(m);
@@ -146,29 +193,37 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
     } else if (v.phase === 'done') {
       // the batch that landed may be an earlier pass than the last one signed: look for each candidate note
       let hit = null;
-      if (v.result?.txHash) {
-        for (const [pass, n] of [...outs.entries()].sort((a, b) => b[0] - a[0])) {
-          const l = await trade.orderLanded(n, v.result.txHash).catch(() => ({ landed: null }));
-          if (l.landed) { hit = { outNote: n, pass, ...l }; break; }
+      const txHash = isObj(v.result) && typeof v.result.txHash === 'string' ? v.result.txHash : null;
+      if (txHash) {
+        for (const [pass, n] of [...outs.entries()].filter(([, n]) => n).sort((a, b) => b[0] - a[0])) {
+          const l = await trade.orderLanded(n, txHash).catch(() => ({ landed: null }));
+          if (l?.landed) { hit = { outNote: n, pass, ...l }; break; }
         }
       }
-      onState({ step: 'settled', txHash: v.result?.txHash });
       // the memo on chain should be the one this page sealed (the note is the page's either way: it holds the keys)
-      if (hit) return { status: 'settled', txHash: v.result.txHash, outNote: hit.outNote, landed: true, memoOnChain: hit.memo ?? null, leafIndex: hit.leafIndex ?? null, block: hit.block ?? null,
-        memoMatches: hit.memo == null ? null : String(hit.memo).toLowerCase() === String(memos.get(hit.pass)).toLowerCase() };
-      // this page's note is not in the named transaction (or none was named): believe 'settled' only if the note really
-      // is spent. Unspent: an order of ours can still land until its deadline, so wait that out before calling it untouched
-      {
-        let spent = null;
-        try { spent = await trade.nullifierSpent(nullifier); } catch { spent = null; }
-        if (spent === false) return afterSigning('the coordinator says the round settled, but this note is not spent');
+      if (hit) {
+        onState({ step: 'settled', txHash });
+        return { status: 'settled', txHash, outNote: hit.outNote, landed: true, memoOnChain: hit.memo ?? null, leafIndex: hit.leafIndex ?? null, block: hit.block ?? null,
+          memoMatches: hit.memo == null ? null : String(hit.memo).toLowerCase() === String(memos.get(hit.pass)).toLowerCase() };
       }
-      return { status: 'settled', txHash: v.result?.txHash ?? null, outNote: outs.get(lastPass) ?? null, outNotes: [...outs.values()], landed: null, why: 'refresh the balance to find the note' };
+      // this page's note is not in the named transaction (or none was named, or the read failed): believe 'settled'
+      // only if the note reads spent. Unspent OR unread: an order of ours can still land until its deadline, so wait
+      // that out (afterSigning keeps reading the note) before calling it untouched
+      let spent = null;
+      try { spent = await trade.nullifierSpent(nullifier); } catch { spent = null; }
+      if (spent !== true) return afterSigning(spent === false ? 'the coordinator says the round settled, but this note is not spent' : 'the coordinator says the round settled, but this page could not read the note to confirm it');
+      onState({ step: 'settled', txHash });
+      return { status: 'settled', txHash, outNote: outs.get(lastPass) ?? null, outNotes: candidates(), landed: null, why: 'refresh the balance to find the note' };
     } else if (v.phase === 'out' || v.phase === 'unknown') {
+      // cut from a round for its size, or the round settled without it, before this page signed anything: join the
+      // next round (the price from the first join still binds)
+      if (!outs.size && v.phase === 'out' && /join the next round/.test(String(v.why || ''))) { rejoin = true; onState({ step: 'waiting for the next round', why: v.why }); break; }
       // (a restarted coordinator, or a ticket dropped while an order of ours was out: afterSigning waits out the deadline)
       return afterSigning(v.why || 'the coordinator no longer has this order');
     } else onState({ step: v.phase === 'send' ? 'sending' : 'waiting for the round', count: v.count });
     await wait(pollMs, signal);
+  }
+  if (rejoin) { token = null; await wait(pollMs, signal); }
   }
   } catch (e) {
     // the buyer stopped (the page's Leave button aborts `signal`): tell the coordinator, so nobody is struck for it
@@ -178,16 +233,18 @@ export async function batchSwap({ url, side, trade, walletPriv, note, minOut = n
         const r = await fetchImpl(base + '/leave', { method: 'POST', headers: { 'content-type': 'application/json' }, body: json({ token }) }).catch(() => null);
         const b = r ? await r.json().catch(() => ({})) : {};
         if (r && r.ok) break;
-        if (r && !/try again in a moment/.test(String(b.error || ''))) break;
+        if (r && !/try again in a moment/.test(String(b?.error || ''))) break;
         await new Promise((ok) => setTimeout(ok, Math.max(pollMs, 250)));
       }
       if (!outs.size) return { status: 'out', why: 'you left the round' };
       // signed already: the order can still land until its deadline; the note says which
       let spent = null;
       try { spent = await trade.nullifierSpent(nullifier); } catch { spent = null; }
-      return spent ? { status: 'settled', txHash: null, outNote: null, outNotes: [...outs.values()], landed: null, why: 'the round settled: refresh the balance' }
+      return spent ? { status: 'settled', txHash: null, outNote: null, outNotes: candidates(), landed: null, why: 'the round settled: refresh the balance' }
         : { status: 'out', why: 'you left the round after signing; the order is void once its deadline passes', unsure: true };
     }
+    // anything else after signing (a bug, an answer this page can't handle): never call the note untouched early
+    if (outs.size) return afterSigning(`stopped: ${e.message}`);
     throw e;
   }
 }

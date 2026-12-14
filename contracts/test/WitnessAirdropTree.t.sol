@@ -10,9 +10,11 @@ import {MerkleProofLib} from "solady/utils/MerkleProofLib.sol";
 /// this cannot change anything onchain; it proves the root it already holds commits to the right tree.
 ///
 /// The tree file (deployments/witness-airdrop-15pct.json, the same file the site serves as witness-airdrop.json) is
-/// committed, and its sha256 is pinned below, so a clean clone checks exactly this tree. A missing tree FAILS; set
+/// committed (marked -text in contracts/.gitattributes, so no checkout rewrites its line endings), and its sha256 is
+/// pinned below, so a clean clone checks exactly this tree. A missing tree FAILS; set
 /// AIRDROP_TREE_OPTIONAL=true only to run the rest of the suite without it. test_fork_deployed_curve_holds_this_root
-/// reads the deployed curve (MAINNET_RPC_URL) so the constants here are the chain's, not just typed in.
+/// reads the deployed curve (MAINNET_RPC_URL; it fails without one unless AIRDROP_FORK_OPTIONAL=true) so the constants
+/// here are the chain's, not just typed in, and runs every published proof through the deployed claimAirdrop.
 contract WitnessAirdropTreeTest is Test {
     bytes32 constant ROOT = 0x955abdaadfada1b60d5fcaef5c9b39d54cbef50f6d1f719401eddc62ce1851ca; // mainnet AIRDROP_ROOT
     uint256 constant AIRDROP_TOTAL = 3_150_000e8;
@@ -104,19 +106,52 @@ contract WitnessAirdropTreeTest is Test {
         }
     }
 
-    /// The constants above are the deployed curve's own: its immutable AIRDROP_ROOT and AIRDROP_TOTAL, read on a
-    /// mainnet fork. Skips without MAINNET_RPC_URL.
+    /// The constants above are the deployed curve's own (its immutable AIRDROP_ROOT and AIRDROP_TOTAL, on Ethereum
+    /// mainnet), and the deployed claimAirdrop accepts every published proof from its own wallet: no leaf stops at
+    /// BadProof, so the leaf encoding is the chain's, not only this test's _leafHash. A wrong allocation or another
+    /// sender does stop at BadProof. Without MAINNET_RPC_URL this FAILS (a skip would be green while the constants
+    /// above are only typed in); set AIRDROP_FORK_OPTIONAL=true to skip it on purpose.
     function test_fork_deployed_curve_holds_this_root() public {
         string memory rpc = vm.envOr("MAINNET_RPC_URL", string(""));
-        if (bytes(rpc).length == 0) vm.skip(true);
+        if (bytes(rpc).length == 0) {
+            if (vm.envOr("AIRDROP_FORK_OPTIONAL", false)) vm.skip(true);
+            revert("set MAINNET_RPC_URL to check the deployed curve (or AIRDROP_FORK_OPTIONAL=true to skip on purpose)");
+        }
         vm.createSelectFork(rpc);
+        assertEq(block.chainid, 1, "MAINNET_RPC_URL is not Ethereum mainnet");
         assertGt(CURVE.code.length, 0, "no curve at the address");
         assertEq(IAirdropCurve(CURVE).AIRDROP_ROOT(), ROOT, "the deployed AIRDROP_ROOT differs");
         assertEq(IAirdropCurve(CURVE).AIRDROP_TOTAL(), AIRDROP_TOTAL, "the deployed AIRDROP_TOTAL differs");
+
+        (Leaf[] memory leaves, string memory json) = _load();
+        bytes4 badProof = bytes4(keccak256("BadProof()"));
+        for (uint256 i; i < leaves.length; i++) {
+            bytes32[] memory proof =
+                vm.parseJsonBytes32Array(json, string.concat(".claims[", vm.toString(i), "].proof"));
+            // from its own wallet: past the proof check (it then stops at NothingToClaim while nothing is unlocked)
+            assertTrue(_claimSelector(leaves[i].wallet, proof, leaves[i]) != badProof, "a published proof fails on the deployed curve");
+            if (i < 3) {
+                Leaf memory wrong = leaves[i];
+                wrong.allocation += 1;
+                assertEq(_claimSelector(leaves[i].wallet, proof, wrong), badProof, "a wrong allocation passed the deployed proof check");
+                assertEq(_claimSelector(address(0xdEaD), proof, leaves[i]), badProof, "another sender passed the deployed proof check");
+            }
+        }
+    }
+
+    /// The revert selector of claimAirdrop(proof, leaf) sent by `from` on the fork (0 if it did not revert).
+    function _claimSelector(address from, bytes32[] memory proof, Leaf memory l) internal returns (bytes4 sel) {
+        vm.prank(from);
+        (bool ok, bytes memory ret) = CURVE.call(
+            abi.encodeCall(IAirdropCurve.claimAirdrop, (proof, l.index, l.allocation, 1, bytes32(uint256(1))))
+        );
+        if (ok || ret.length < 4) return bytes4(0);
+        assembly { sel := mload(add(ret, 32)) }
     }
 }
 
 interface IAirdropCurve {
     function AIRDROP_ROOT() external view returns (bytes32);
     function AIRDROP_TOTAL() external view returns (uint256);
+    function claimAirdrop(bytes32[] calldata proof, uint256 index, uint256 allocation, uint256 amount, bytes32 commit) external;
 }

@@ -561,22 +561,43 @@ How it behaves now (after both audits):
   the round's reserves against the live pool.
 - The server: rate limits are one counter per address a minute (constant memory), the order token travels in an
   `x-order-token` header (never in a URL or access log), and the strike and result maps are capped.
-- The page signs only a round whose size moves the price at most `maxImpactBps` (15% on the page) against the pool's
-  marginal price after its fee: its minimum on every pass is the note at that price less 15% (`minOut` adds a fixed
-  floor). The coordinator cuts each round at pricing to 12% (`MAX_IMPACT_BPS`), in join order, the rest out with no
-  strike, so an honest round is never declined for its size and adding size gets nobody struck (IMD 92e745b #2).
+- The page's minimum on every pass is the higher of two, each the note at the pool's marginal price (after its fee)
+  less `maxImpactBps` (15% on the page): at the pool as it was when the buyer JOINED, and at the round's own reserves
+  (`minOut` adds a fixed floor). The first bounds the price itself, the round's size plus any move since joining,
+  whoever moved it: a pool pushed between joining and pricing is refused, not followed (IMD 40f5c1d #2). The second
+  bounds the round's own size when the price has risen since. A real market move bigger than the slack between the
+  coordinator's 12% and the page's 15% means a free decline, and the buyer is told the price moved.
+- The coordinator keeps rounds under 12% (`MAX_IMPACT_BPS`, which must be under the page's 15%): at join a note is
+  taken only if `minOrders` notes its size would fit on the pool as it is then (a bigger note is told to swap alone),
+  so any `minOrders` tickets always fit together and no early ticket can crowd a round below `minOrders` (IMD 40f5c1d
+  #1). At pricing a ticket the pool has since made too big leaves, then tickets in join order while the total fits;
+  the rest leave with no strike and the page rejoins the next round by itself. An honest round is never declined for
+  its size, and adding size gets nobody struck or shut out (IMD 92e745b #2).
 - The page checks the round's fee against its OWN relay quote, for its own batch size (4), before joining and again
-  before every signature (`signOrder` `maxFee`): at most 1.5x. A quote it cannot read keeps the last good one; with
-  none it neither joins nor signs (IMD 92e745b #1). It is handed each pass's new note before the order goes out (so
-  it can keep it), and checks the memo on chain is the one it sealed.
-- Joining is safe to retry: the same note joining again gets its existing token back (IMD 92e745b #5). A failed
-  spent-read while looking for a landed send throws (the round re-prices, no strikes), never reads as "not spent"
-  (IMD 92e745b #4).
+  before every signature (`signOrder` `maxFee`): at most 1.5x. A sell's quote (in WIT) is priced at the pool it
+  joined at, so a pushed pool can't raise the cap (IMD 40f5c1d #2). A quote it cannot read keeps the last good one;
+  with none it neither joins nor signs (IMD 92e745b #1). The server refuses to start with `MIN_ORDERS` under 3, which
+  no default page could join (IMD 40f5c1d #12). The page is handed each pass's new note before the order goes out
+  (so it can keep it), and checks the memo on chain is the one it sealed.
+- Joining is safe to retry in any phase: the same note joining again gets its existing token back, so a lost answer
+  as the round prices strikes nobody (IMD 92e745b #5, 40f5c1d #3). A page reloaded mid-round asks once, gets its
+  token back, and treats a pass it signed before the reload as an order of its own that can still land.
+- A send is recorded as settled only from the chain: its notes all spent AND the spending block holding its output
+  notes, the transaction named from the chain. That holds for the relay's "settled" too (its word alone settles
+  nothing: IMD 40f5c1d #11), and notes each spent some other way are never a landing (#6). A failed read while
+  looking (the spent read or the settle-transaction lookup) throws and the round re-prices with no strikes, never
+  "not spent" or "not this send" (IMD 92e745b #4, 40f5c1d #7). A send stays open (its tickets "pending", exempt from
+  the size cut, fee check and back-off) only until the chain is 5 minutes past its deadline (#8), and open sends are
+  checked while the round waits for orders too, so a batch that lands late is found and a dropped buyer's strike
+  taken back whether or not the round prices again (#10).
+- A leave that arrives while the round is being priced is applied as a plain leave before the pass is built (the
+  leaver saw no price): no pass is voided by it, and it is not a free decline (IMD 40f5c1d #9).
 - The page retries network errors and busy answers (a sign whose answer is lost included), declines only a round it
   actually refuses, retries a leave the coordinator is too busy for, and once it has signed anything it never calls
-  the note untouched (whatever the coordinator says) until the note is spent or the chain passes the last signed
-  deadline (+5 minutes). A "settled" whose transaction does not hold this page's note (or names none) is believed
-  only if the note is spent; otherwise the deadline is waited out (IMD 92e745b #3). Chain time throughout.
+  the note untouched (whatever the coordinator says, an answer of the wrong shape included) until the note is spent
+  or the chain passes the last signed deadline (+5 minutes) (IMD 40f5c1d #5). A "settled" whose transaction does not
+  hold this page's note (or names none) is believed only if the note reads spent; unspent, or a read that failed,
+  waits out the deadline (IMD 92e745b #3, 40f5c1d #4). Chain time throughout.
 - Privacy limits (by design, not fixed): a buyer sees the round's total and count, so a buyer who stays through a
   dropout can work out the dropout's exact amount, and sybils in a small round can work out the rest. The total is
   needed to check the price. The coordinator learns each note's leaf and value at join and its `nk` at join and

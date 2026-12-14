@@ -6,8 +6,9 @@
 //
 //   RPC=<mainnet rpc> RELAY=https://api.tacit.finance ORIGINS=https://witness.mylesdaughtry.com node mint/coordinator-server.mjs
 //
-// Env: PORT (8790), BIND (127.0.0.1; put a TLS proxy in front), POOL, MIN_ORDERS (4), MAX_ORDERS (32), JOIN_MS (120000),
-// SIGN_MS (45000), MAX_IMPACT_BPS (1200: a round's price impact cap; keep it under the page's 1500), RATE_GET / RATE_POST / RATE_JOIN (per address a minute), MAX_PER_SOURCE / MAX_PER_KEY (notes per address /
+// Env: PORT (8790), BIND (127.0.0.1; put a TLS proxy in front), POOL, MIN_ORDERS (4; 3 or more, or no default page can
+// join: the fee is split over MIN_ORDERS and a page caps it at 1.5x its own quote for 4), MAX_ORDERS (32), JOIN_MS (120000),
+// SIGN_MS (45000), MAX_IMPACT_BPS (1200: a round's price impact cap; must be under the page's 1500), RATE_GET / RATE_POST / RATE_JOIN (per address a minute), MAX_PER_SOURCE / MAX_PER_KEY (notes per address /
 // per key in a round, 4), ORIGINS (comma list allowed by CORS), SIDES (buy,sell), TRUST_PROXY (1 behind a proxy that sets
 // x-forwarded-for).
 //
@@ -34,6 +35,11 @@ const trade = makeWitnessTrade({ pool: POOL, rpc: env.RPC, relayBase: env.RELAY,
 const opts = { minOrders: Number(env.MIN_ORDERS || 4), maxOrders: Number(env.MAX_ORDERS || 32), joinMs: Number(env.JOIN_MS || 120_000), signMs: Number(env.SIGN_MS || 45_000),
   maxTicketsPerSource: Number(env.MAX_PER_SOURCE || 4), maxTicketsPerOwner: Number(env.MAX_PER_KEY || 4),
   maxImpactBps: Number(env.MAX_IMPACT_BPS || 1200) };
+// limits coupled to the page's defaults (witness-batch-client): refuse to start with ones no default page can use.
+// The round fee is the relay quote split over MIN_ORDERS; a page accepts at most 1.5x its own quote for a batch of 4,
+// so MIN_ORDERS 2 or 1 (2x, 4x) would be refused by every page. A cap at or over the page's 15% gets rounds declined.
+if (!(Number.isInteger(opts.minOrders) && opts.minOrders >= 3)) { console.error('coordinator: MIN_ORDERS must be 3 or more (the page refuses a fee above 1.5x its own quote for 4 orders)'); process.exit(1); }
+if (!(Number.isInteger(opts.maxImpactBps) && opts.maxImpactBps > 0 && opts.maxImpactBps < 1500)) { console.error('coordinator: MAX_IMPACT_BPS must be 1 to 1499 (under the page\'s 1500)'); process.exit(1); }
 const coords = Object.fromEntries((env.SIDES || 'buy,sell').split(',').map((side) => [side, makeCoordinator({ trade, records, chain, side, ...opts,
   log: (m) => console.log(`[${new Date().toISOString()}] ${side}: ${m}`) })]));
 

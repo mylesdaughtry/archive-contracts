@@ -39,8 +39,15 @@ function world({ values, side = 'buy', reserves = { init: true, reserveA: 330_00
   const leaves = ['0x' + 'ab'.repeat(32), ...notes.map((n) => n.leaf)];
   // blocks the chain has inserts in: the notes' own, plus settles the tests add (block → { tx, leaves })
   const blocks = new Map(notes.map((n) => [n.block, { tx: '0x' + n.block.toString(16).padStart(64, '0'), leaves: [n.leaf] }]));
-  const state = { reserves: { ...reserves }, spent: new Set(), spentAt: new Map(), blocks, sent: [], quotes: 0, fee: FEE,
-    relay: async (job) => ({ status: 'settled', txHash: '0x' + 'cd'.repeat(32) }), hooks: {} };
+  // the relay stub lands what it calls settled (its notes spent, its output notes inserted, in a block of their own):
+  // the coordinator checks the chain, not the relay's word
+  const state = { reserves: { ...reserves }, spent: new Set(), spentAt: new Map(), blocks, sent: [], quotes: 0, fee: FEE, nextBlock: 250, hooks: {} };
+  state.landJob = (job, tx = '0x' + 'cd'.repeat(32), b = state.nextBlock++) => {
+    for (const nu of job.nullifiers) { state.spent.add(lc(nu)); state.spentAt.set(lc(nu), b); }
+    state.blocks.set(b, { tx, leaves: job.leaves });
+    return tx;
+  };
+  state.relay = async (job) => ({ status: 'settled', txHash: state.landJob(job) });
   const records = {
     witnessFrom: async (c, kind, from, to, targets) => {
       if (state.hooks.witness) await state.hooks.witness(from);
@@ -61,7 +68,7 @@ function world({ values, side = 'buy', reserves = { init: true, reserveA: 330_00
     settleBatch: async (job, opts) => { state.sent.push({ job, opts }); return state.relay(job); },
   };
   const logs = [];
-  const co = makeCoordinator({ trade, records, chain, side, minOrders: 3, maxOrders: 8, joinMs: 60_000, signMs: 30_000, now: () => clock.ms, log: (m) => logs.push(m), ...coOpts });
+  const co = makeCoordinator({ trade, records, chain, side, minOrders: 3, maxOrders: 8, joinMs: 60_000, signMs: 30_000, now: () => clock.ms, log: (m) => logs.push(m), pause: async () => {}, ...coOpts });
   return { co, notes, clock, state, logs, T, trade };
 }
 // a buyer's browser: join, then sign whatever the coordinator shows
@@ -301,11 +308,7 @@ async function toSign(w, which = [0, 1, 2, 3]) {
   return tokens;
 }
 // the relay "lands" a job: its nullifiers spent in block `b`, its output notes inserted there by tx `tx`
-function land(w, job, b = 250, tx = '0x' + 'ee'.repeat(32)) {
-  for (const nu of job.nullifiers) { w.state.spent.add(lc(nu)); w.state.spentAt.set(lc(nu), b); }
-  w.state.blocks.set(b, { tx, leaves: job.leaves });
-  return tx;
-}
+function land(w, job, b = undefined, tx = '0x' + 'ee'.repeat(32)) { return w.state.landJob(job, tx, b); }
 // an in-process "HTTP" for witness-batch-client, routed the way coordinator-server.mjs routes (bigint → string)
 function fetchFor(co, { failOnce = {} } = {}) {
   const js = (v) => JSON.parse(JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? x.toString() : x)));
@@ -323,7 +326,16 @@ function fetchFor(co, { failOnce = {} } = {}) {
   };
 }
 // a page's trade module: its own keys, reading the same (stubbed) pool and relay quote as the coordinator
-function pageTrade(w) { const t = buyerTrade(); t.readPool = w.trade.readPool; t.quoteRelayFees = w.trade.quoteRelayFees; return t; }
+// (and the same stub chain: its own spent read, and the receipt lookup for a named transaction)
+function pageTrade(w) {
+  const t = buyerTrade(); t.readPool = w.trade.readPool; t.quoteRelayFees = w.trade.quoteRelayFees;
+  t.nullifierSpent = async (nu) => w.state.spent.has(lc(nu));
+  t.orderLanded = async (n, tx) => {
+    for (const [b, x] of w.state.blocks) if (lc(x.tx) === lc(tx) && x.leaves.some((l) => lc(l) === lc(n.leaf))) return { landed: true, block: b, memo: null };
+    return { landed: false };
+  };
+  return t;
+}
 async function drive(w, promises, { stepMs = 31_000, rounds = 40 } = {}) {
   let done = false; Promise.allSettled(promises).then(() => { done = true; });
   for (let k = 0; k < rounds && !done; k++) { await sleep(15); w.clock.ms += stepMs; await w.co.tick(); }
@@ -748,7 +760,7 @@ test('review #1: one buyer spending its own note after a failed send cannot get 
   await w.co.tick();
   await signAll(w, tokens, [0, 1, 2]);
   try { w.co.sign(tokens[3], (await buyerTrade().signOrder({ walletPriv: WALLETS[3], note: w.notes[3], round: w.co.orderView(tokens[3]).round, now: w.clock.chainSecs, checkPool: false })).order); } catch { /* fine either way */ }
-  w.state.relay = async () => ({ status: 'settled', txHash: '0x' + 'ab'.repeat(32) });
+  w.state.relay = async (job) => ({ status: 'settled', txHash: land(w, job, undefined, '0x' + 'ab'.repeat(32)) });
   await w.co.tick();
   for (const i of [0, 1, 2]) assert.notEqual(w.co.orderView(tokens[i]).result?.txHash ?? 'none', null, `wallet ${i} is not told 'settled' with no transaction`);
   assert.equal(w.co.orderView(tokens[3]).why, 'spent');
@@ -855,22 +867,21 @@ test('IMD 2 (P4): four 0.1 ETH buyers on the 3.3 ETH launch pool settle with the
   assert.equal(w.co._strikes.size, 0);
 });
 
-test('IMD 2: a round is cut to the coordinator\'s price-impact cap (join order, no strikes); a note too big alone is told to swap alone', async () => {
-  // 3.3 ETH pool, a 9% cap: three 0.1 ETH notes fit (8.2%), the fourth and fifth are cut
+test('IMD 2: a round is cut to the coordinator\'s price-impact cap (join order, no strikes); a note too big for a round is told to swap alone at join', async () => {
+  // 3.3 ETH pool, a 9% cap, rounds of 2: a 0.6 ETH note is refused at join; three 0.1 ETH notes fit (8.2%), the 4th and 5th are cut
   const w = world({ values: [10_000_000n, 10_000_000n, 10_000_000n, 10_000_000n, 10_000_000n, 60_000_000n], co: { minOrders: 2, maxImpactBps: 900 } });
   await w.co.tick();
-  const tokens = await joinAll(w, [5, 0, 1, 2, 3, 4]);
+  await assert.rejects(w.co.join(w.T.orderTicket({ note: w.notes[5], roundId: w.co.publicView().roundId })), /too large for a round.*swap it alone/);
+  const tokens = await joinAll(w, [0, 1, 2, 3, 4]);
   w.clock.ms += 61_000; await w.co.tick();
-  assert.match(w.co.orderView(tokens[0]).why, /alone/);
   const snap = w.co._state().snapshot;
   assert.ok(snap, 'priced');
   assert.ok(w.trade.batchImpactBps('buy', snap.total, snap.reserveA, snap.reserveB) <= 900);
-  const cut = tokens.slice(1).filter((t) => /full for the pool/.test(w.co.orderView(t).why || ''));
-  assert.ok(cut.length >= 1, 'some cut');
-  assert.equal(snap.count + cut.length, 5);
+  const cut = tokens.filter((t) => /full for the pool/.test(w.co.orderView(t).why || ''));
+  assert.deepEqual([snap.count, cut.length], [3, 2]);
   assert.equal(w.co._strikes.size, 0);
   // a page with a 10% limit signs what a 9% coordinator priced
-  for (const [k, t] of tokens.slice(1).entries()) {
+  for (const [k, t] of tokens.entries()) {
     const v = w.co.orderView(t);
     if (v.phase !== 'sign') continue;
     const n = w.notes[k], T = pageTrade(w);
@@ -933,4 +944,309 @@ test('IMD 5 (P5): a lost /join answer is retried and gets the same token back; t
   const a = await w2.co.join(tk), b = await w2.co.join(tk);
   assert.equal(a.token, b.token);
   assert.equal(w2.co.publicView().count, 1);
+});
+
+// ---- IMD review of 40f5c1d (job 64fd8a01, 2026-12-14): one test per finding, from the report's own reproductions ----
+const SERVER = { minOrders: 4, maxOrders: 32, joinMs: 120_000, signMs: 45_000 }; // coordinator-server.mjs's defaults
+const tenth = (n) => Array(n).fill(10_000_000n); // 0.1 ETH notes
+const pageOf = (w, i, extra = {}) => batchSwap({ url: 'http://co', side: extra.side || 'buy', trade: extra.trade || pageTrade(w), checkPool: false, walletPriv: WALLETS[i], note: w.notes[i],
+  fetchImpl: extra.fetchImpl || fetchFor(w.co), pollMs: 2, chainNow: async () => w.clock.chainSecs, maxWaitMs: 20_000, ...extra });
+
+test('IMD2 1: a note too big to share a round is refused at join, so early joiners can\'t crowd the round below minOrders', async () => {
+  // case 1: a 0.4 ETH note first (4 like it would move the 3.3 ETH pool past 12%), then four 0.1 ETH notes
+  const w = world({ values: [40_000_000n, ...tenth(4)], co: SERVER });
+  await w.co.tick();
+  await assert.rejects(w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: w.co.publicView().roundId }), { source: 'big' }), /too large for a round/);
+  await joinAll(w, [1, 2, 3, 4]);
+  w.clock.ms += 121_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'sign'); assert.equal(w.co.publicView().count, 4);
+  // case 2, all honest: whatever joins, any minOrders tickets in a round fit together, so a round that has them prices
+  const w2 = world({ values: [15_000_000n, 15_000_000n, 15_000_000n, 5_000_000n, 5_000_000n, 5_000_000n, 5_000_000n], co: SERVER });
+  await w2.co.tick();
+  for (const i of [0, 1, 2]) await assert.rejects(w2.co.join(w2.T.orderTicket({ note: w2.notes[i], roundId: w2.co.publicView().roundId }), { source: `s${i}` }), /too large/);
+  await joinAll(w2, [3, 4, 5, 6]);
+  w2.clock.ms += 121_000; await w2.co.tick();
+  assert.equal(w2.co.publicView().phase, 'sign');
+  // the pool moves after joining (a sell halves the ETH side): a ticket now too big leaves at pricing, no strike
+  const w3 = world({ values: [...tenth(3), 2_000_000n, 2_000_000n, 2_000_000n], co: { minOrders: 3 } });
+  await w3.co.tick();
+  const t3 = await joinAll(w3, [0, 1, 2, 3, 4, 5]);
+  w3.state.reserves = { reserveA: 165_000_000n, reserveB: 1_320_000_000_000_000n };
+  w3.clock.ms += 61_000; await w3.co.tick();
+  assert.match(w3.co.orderView(t3[0]).why, /pool moved since you joined.*too large/);
+  assert.equal(w3.co.publicView().phase, 'sign'); assert.equal(w3.co.publicView().count, 3);
+  assert.equal(w3.co._strikes.size, 0);
+});
+
+test('IMD2 1: a page cut from a round for its size rejoins the next round by itself (nothing signed)', async () => {
+  const w = world({ values: tenth(5), co: { minOrders: 3 } }); // 3 x 0.1 = 8.2%, 4 = 10.6%, 5 = 12.9%: the 5th is cut
+  await w.co.tick();
+  const others = await joinAll(w, [0, 1, 2, 3]);
+  const steps = []; const ctl = new AbortController();
+  const p = pageOf(w, 4, { signal: ctl.signal, onState: (st) => steps.push(st.step + (st.why ? ': ' + st.why : '')) });
+  for (let k = 0; k < 200 && w.co.publicView().count < 5; k++) await sleep(5);
+  w.clock.ms += 61_000; await w.co.tick();
+  await signAll(w, others, [0, 1, 2, 3]);
+  await w.co.tick(); // settles the four; the next round opens
+  for (let k = 0; k < 400 && w.co.publicView().count < 1; k++) await sleep(5);
+  assert.ok(steps.some((x) => /full for the pool/.test(x)), steps.join(' | '));
+  assert.equal(w.co.publicView().count, 1, 'the cut page is in the next round');
+  ctl.abort();
+  const r = await p;
+  assert.equal(r.status, 'out'); assert.equal(w.co._strikes.size, 0);
+});
+
+test('IMD2 2: a pool pushed between joining and pricing is refused by every page: the minimum is from the joined price', async () => {
+  const w = world({ values: tenth(4), co: SERVER });
+  await w.co.tick();
+  const pages = [0, 1, 2, 3].map((i) => pageOf(w, i));
+  for (let k = 0; k < 400 && w.co.publicView().count < 4; k++) await sleep(5);
+  // a 3.3 ETH buy before pricing: the pool doubles on the ETH side (WIT about 4x dearer)
+  w.state.reserves = { reserveA: 660_000_000n, reserveB: 333_333_333_333_334n };
+  w.clock.ms += 121_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'sign');
+  const res = await Promise.all(pages); // (no tick meanwhile: every page sees pass 1)
+  assert.deepEqual(res.map((r) => r.status), ['out', 'out', 'out', 'out']);
+  for (const r of res) assert.match(r.why, /more than 15% worse than when you joined/);
+  assert.equal(w.state.sent.length, 0, 'nothing signed, nothing sent');
+  // control: the same pool not pushed settles (and a price that rose since joining is no reason to refuse)
+  const w2 = world({ values: tenth(4), co: SERVER });
+  await w2.co.tick();
+  const pages2 = [0, 1, 2, 3].map((i) => pageOf(w2, i));
+  for (let k = 0; k < 400 && w2.co.publicView().count < 4; k++) await sleep(5);
+  w2.state.reserves = { reserveA: 320_000_000n, reserveB: 680_625_000_000_000n }; // a small sell: WIT a little cheaper
+  const res2 = await drive(w2, pages2, { stepMs: 31_000 });
+  assert.deepEqual(res2.map((r) => r.status), ['settled', 'settled', 'settled', 'settled'], JSON.stringify(res2.map((r) => r.why)));
+});
+
+test('IMD2 2: a sell page prices its own fee quote at the pool it joined at, not a pool pushed since', async () => {
+  const w = world({ values: V4, side: 'sell' });
+  await w.co.tick();
+  const asked = [];
+  const T = pageTrade(w); T.quoteRelayFees = async (o) => { asked.push(o.reserves ? [o.reserves.reserveA, o.reserves.reserveB] : null); return { orderFee: FEE }; };
+  const p = pageOf(w, 0, { side: 'sell', trade: T });
+  for (let k = 0; k < 200 && w.co.publicView().count < 1; k++) await sleep(5);
+  const joined = [330_000_000n, 660_000_000_000_000n];
+  const others = await joinAll(w, [1, 2]);
+  w.state.reserves = { reserveA: 165_000_000n, reserveB: 1_320_000_000_000_000n }; // pushed: WIT 4x cheaper
+  w.clock.ms += 61_000; await w.co.tick();
+  for (let k = 0; k < 400 && !w.co._state()?.signed?.has(lc(w.notes[0].leaf)) && !(await Promise.race([p.then(() => true), sleep(1).then(() => false)])); k++);
+  assert.ok(asked.length >= 2);
+  for (const a of asked) assert.deepEqual(a, joined, 'every quote at the joined pool');
+  void others; void p.catch(() => {});
+});
+
+test('IMD2 3: a lost /join answer retried after the round priced gets the same token, and the page signs (nobody struck)', async () => {
+  const w = world({ values: V4, co: { maxOrders: 4 } });
+  await w.co.tick();
+  const tokens = await joinAll(w, [0, 1, 2]);
+  const tk = w.T.orderTicket({ note: w.notes[3], roundId: w.co.publicView().roundId });
+  const a = await w.co.join(tk, { source: '10.0.0.3' }); // stored; the answer is "lost"
+  await w.co.tick(); // full: priced
+  assert.equal(w.co.publicView().phase, 'sign');
+  assert.equal((await w.co.join(tk, { source: '10.0.0.3' })).token, a.token);
+  // end to end: the page's first /join answer is lost as the round prices; it retries, signs, and settles
+  const w2 = world({ values: V4, co: { maxOrders: 4 } });
+  await w2.co.tick();
+  const others = await joinAll(w2, [0, 1, 2]);
+  const base = fetchFor(w2.co); let lost = true;
+  const fetchImpl = async (url, init) => { const r = await base(url, init); if (/\/join$/.test(url) && lost) { lost = false; await w2.co.tick(); throw new TypeError('fetch failed'); } return r; };
+  const p = pageOf(w2, 3, { fetchImpl });
+  for (let k = 0; k < 400 && !w2.co._state()?.signed?.has(lc(w2.notes[3].leaf)); k++) await sleep(5);
+  assert.ok(w2.co._state().signed.has(lc(w2.notes[3].leaf)), 'the page got its token back and signed');
+  await signAll(w2, others, [0, 1, 2]);
+  await w2.co.tick();
+  assert.equal((await p).status, 'settled');
+  assert.equal(w2.co._strikes.size, 0);
+  void tokens;
+});
+
+test('IMD2 3: a reloaded page whose note already signed this pass waits out the deadline instead of calling it untouched', async () => {
+  const w = world({ values: V4 });
+  const tokens = await toSign(w);
+  await signAll(w, tokens, [0]); // an earlier copy of the page signed for note 0
+  let forget = false;
+  const base = fetchFor(w.co);
+  const fetchImpl = async (url, init) => (forget && /\/order/.test(url) ? { status: 200, ok: true, json: async () => ({ phase: 'unknown' }) } : base(url, init));
+  const steps = [];
+  const p = pageOf(w, 0, { fetchImpl, onState: (st) => steps.push(st.step) });
+  for (let k = 0; k < 400 && !steps.includes('already signed'); k++) await sleep(5);
+  assert.ok(steps.includes('already signed'), steps.join(' | '));
+  forget = true; // the coordinator now forgets the order (a restart)
+  await sleep(100);
+  assert.equal(await Promise.race([p.then(() => 'returned'), sleep(5).then(() => 'waiting')]), 'waiting', 'an order of this note is out: wait');
+  w.clock.chainSecs += 3600; // past the deadline, note unspent: now it may say so
+  const r = await p;
+  assert.equal(r.status, 'out');
+});
+
+test('IMD2 4: "done" with the page\'s spent-read failing is never reported settled', async () => {
+  // case 1: nothing signed
+  const T = pageTrade(world({ values: V4 }));
+  T.orderLanded = async () => ({ landed: false }); T.nullifierSpent = async () => { throw new Error('HTTP 429'); };
+  const resp = (b) => ({ status: 200, ok: true, json: async () => b });
+  const fake = async (url) => (/\/round/.test(url) ? resp({ phase: 'join', fee: '13000', roundId: '0x' + '01'.repeat(32), count: 0 })
+    : /\/join/.test(url) ? resp({ token: 't' }) : resp({ phase: 'done', result: { status: 'settled', txHash: '0x' + '99'.repeat(32) } }));
+  const w0 = world({ values: V4 });
+  const r1 = await batchSwap({ url: 'http://co', side: 'buy', trade: T, checkPool: false, walletPriv: WALLETS[0], note: w0.notes[0], fetchImpl: fake, pollMs: 2, chainNow: async () => w0.clock.chainSecs, maxWaitMs: 20_000 });
+  assert.equal(r1.status, 'out');
+  // case 2: signed pass 1; then a false "done" and the read fails: wait out the deadline, then "out", unsure
+  const w = world({ values: V4 });
+  await w.co.tick();
+  const T2 = pageTrade(w); T2.orderLanded = async () => ({ landed: false }); T2.nullifierSpent = async () => { throw new Error('HTTP 429'); };
+  const base = fetchFor(w.co);
+  const fetchImpl = async (url, init) => (/\/order/.test(url) && w.co._state()?.signed?.size ? resp({ phase: 'done', result: { status: 'settled', txHash: '0x' + '99'.repeat(32) } }) : base(url, init));
+  const p = pageOf(w, 0, { trade: T2, fetchImpl, onState: (st) => { if (st.step === 'waiting out the deadline') w.clock.chainSecs += 3000; } });
+  for (let k = 0; k < 100 && w.co.publicView().count === 0; k++) await sleep(5);
+  for (const i of [1, 2, 3]) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: w.co.publicView().roundId }));
+  w.clock.ms += 61_000; await w.co.tick();
+  const r2 = await p;
+  assert.equal(r2.status, 'out'); assert.equal(r2.unsure, true);
+  assert.equal(w.state.sent.length, 0);
+});
+
+test('IMD2 5: after signing, an answer of the wrong shape never ends the wait early', async () => {
+  for (const bad of [null, 'round', { phase: 'sign', signed: false, round: { pass: 99, fee: 'x' } }]) {
+    const w = world({ values: V4 });
+    await w.co.tick();
+    const base = fetchFor(w.co);
+    const resp = (b) => ({ status: 200, ok: true, json: async () => b });
+    const fetchImpl = async (url, init) => (/\/order/.test(url) && w.co._state()?.signed?.has(lc(w.notes[0].leaf)) ? resp(bad) : base(url, init));
+    const p = pageOf(w, 0, { fetchImpl, maxWaitMs: 1500 });
+    for (let k = 0; k < 100 && w.co.publicView().count === 0; k++) await sleep(5);
+    for (const i of [1, 2, 3]) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: w.co.publicView().roundId }));
+    w.clock.ms += 61_000; await w.co.tick();
+    for (let k = 0; k < 200 && !w.co._state().signed.has(lc(w.notes[0].leaf)); k++) await sleep(5);
+    await sleep(60);
+    assert.equal(await Promise.race([p.then(() => 'returned', (e) => 'threw: ' + e.message), sleep(5).then(() => 'waiting')]), 'waiting', JSON.stringify(bad));
+    w.state.spent.add(lc(nuOf(w, 0))); // the batch landed; once its wait is over the page reads the note
+    w.clock.chainSecs += 3600;
+    assert.equal((await p).status, 'settled');
+  }
+});
+
+test('IMD2 6: notes each spent elsewhere after a refused send are not recorded as that send settling', async () => {
+  const w = world({ values: [...V4, ...V4], co: { maxPasses: 1 } });
+  w.state.relay = async () => ({ status: 'failed', error: 'refused' });
+  await w.co.tick();
+  const t1 = await joinAll(w, [0, 1, 2, 3]);
+  w.clock.ms += 61_000; await w.co.tick();
+  await signAll(w, t1, [0, 1, 2, 3]);
+  await w.co.tick();
+  assert.equal(w.co._history().length, 0);
+  for (const t of t1) w.co.leave(t);
+  for (const i of [0, 1, 2, 3]) { // each swapped alone, in a block of its own
+    w.state.spent.add(lc(nuOf(w, i))); w.state.spentAt.set(lc(nuOf(w, i)), 300 + i);
+    w.state.blocks.set(300 + i, { tx: '0x' + (300 + i).toString(16).padStart(64, '0'), leaves: ['0x' + (i + 1).toString(16).repeat(64)] });
+  }
+  const t2 = await joinAll(w, [4, 5, 6, 7]);
+  w.clock.ms += 61_000; await w.co.tick();
+  await signAll(w, t2, [4, 5, 6, 7]);
+  await w.co.tick();
+  assert.equal(w.co._history().length, 0, 'no settle recorded');
+  assert.equal(w.co.publicView().last, null);
+  assert.equal(w.co.orderView(t1[0]).phase, 'out');
+});
+
+test('IMD2 7: a failed read while finding the settle transaction re-prices; the batch is later credited to the pass that landed', async () => {
+  const w = world({ values: V4 });
+  const tokens = await toSign(w);
+  await signAll(w, tokens, [0, 1, 2, 3]);
+  let job1 = null;
+  w.state.relay = async (job) => { job1 ??= job; return { status: 'failed', error: 'timed out' }; };
+  await w.co.tick(); // pass 1 sent, failed; pass 2 priced
+  await signAll(w, tokens, [0, 1, 2]);
+  w.clock.ms += 31_000; await w.co.tick(); // note 3 struck and dropped; pass 3
+  assert.equal(w.co._strikeCount('owner:' + lc(w.notes[3].owner)), 1);
+  await signAll(w, tokens, [0, 1, 2]);
+  let tx1 = null, failOnce = true;
+  const spentAt = w.state.spentAt.get.bind(w.state.spentAt);
+  w.state.relay = async () => { tx1 = land(w, job1, undefined, '0x' + 'f1'.repeat(32)); return { status: 'failed', error: 'timed out' }; };
+  const rec = w.co; void rec;
+  // the records stub's spentAt fails once
+  const origGet = w.state.spentAt.get;
+  w.state.spentAt.get = function (k) { if (tx1 && failOnce) { failOnce = false; throw new Error('HTTP 429'); } return origGet.call(this, k); };
+  await w.co.tick();
+  for (let k = 0; k < 6 && !w.co.orderView(tokens[0]).result; k++) { w.clock.ms += 16_000; await w.co.tick(); }
+  const h = w.co._history()[0];
+  assert.deepEqual([h.result.txHash, h.result.count, h.result.pass], [tx1, 4, 1]);
+  assert.equal(w.co.orderView(tokens[3]).phase, 'done', 'the dropped buyer\'s order settled, and it is told so');
+  assert.equal(w.co._strikes.size, 0, 'and its strike is taken back');
+  void spentAt;
+});
+
+test('IMD2 8: a send past its deadline stops being pending: the size cut applies again', async () => {
+  const w = world({ values: tenth(4), co: { maxPasses: 1, minOrders: 2 } });
+  w.state.relay = async () => ({ status: 'failed', error: 'refused' });
+  const tokens = await toSign(w);
+  await signAll(w, tokens, [0, 1, 2, 3]);
+  await w.co.tick(); // refused: back to join, the send unresolved
+  w.clock.chainSecs += 7200; // its deadline is long past
+  w.state.reserves = { reserveA: 165_000_000n, reserveB: 330_000_000_000_000n };
+  w.clock.ms += 61_000; await w.co.tick(); await w.co.tick();
+  assert.ok(w.co._state().attempts.every((a) => a.done), 'closed');
+  const snap = w.co._state().snapshot;
+  if (snap) assert.ok(w.trade.batchImpactBps('buy', snap.total, snap.reserveA, snap.reserveB) <= 1200);
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('IMD2 9: leaves posted while the round is priced are plain leaves: no pass voided, no free declines', async () => {
+  const w = world({ values: Array(7).fill(1_000_000n) });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId; const tokens = [];
+  for (const i of [0, 1, 2]) tokens.push((await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: '6.6.6.6' })).token);
+  for (const i of [3, 4, 5, 6]) tokens.push((await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.0.${i}` })).token);
+  let once = true;
+  w.state.hooks.witness = async () => { if (once) { once = false; for (const t of tokens.slice(0, 3)) assert.deepEqual(w.co.leave(t), { left: true, queued: true }); } };
+  w.clock.ms += 61_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'sign');
+  assert.equal(w.co.publicView().pass, 1);
+  assert.equal(w.co._state().snapshot.count, 4, 'the pass is built without the leavers');
+  assert.equal(w.co._state().needsReprice, false, 'and is not void');
+  assert.equal(w.co.orderView(tokens[0]).why, 'left');
+  await signAll(w, tokens.slice(3), [3, 4, 5, 6]);
+  await w.co.tick();
+  assert.equal(w.state.sent.length, 1);
+});
+
+test('IMD2 10: a batch that lands after the relay\'s error is found while the round waits under minOrders', async () => {
+  const w = world({ values: [...V4, 900_000n], co: { minOrders: 4 } });
+  const tokens = await toSign(w);
+  await signAll(w, tokens, [0, 1, 2, 3]);
+  let job1 = null;
+  w.state.relay = async (job) => { job1 ??= job; return { status: 'failed', error: 'timed out' }; };
+  await w.co.tick(); // pass 2 priced
+  const tx1 = land(w, job1, undefined, '0x' + 'a1'.repeat(32));
+  await signAll(w, tokens, [0, 1, 2]);
+  w.clock.ms += 31_000; await w.co.tick(); // note 3 dropped with a strike: 3 < minOrders, back to join
+  for (let k = 0; k < 4; k++) { w.clock.ms += 16_000; await w.co.tick(); }
+  assert.equal(w.co._history()[0]?.result.txHash, tx1);
+  for (const t of tokens) assert.equal(w.co.orderView(t).phase, 'done');
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('IMD2 11: the relay\'s "settled" alone does not settle a round: its notes must be spent, its outputs on chain', async () => {
+  const w = world({ values: V4 });
+  const tokens = await toSign(w);
+  await signAll(w, tokens, [0, 1, 2, 3]);
+  w.state.relay = async () => ({ status: 'settled', txHash: '0x' + 'ab'.repeat(32) }); // lands nothing
+  await w.co.tick();
+  assert.equal(w.co.publicView().last, null);
+  assert.notEqual(w.co.orderView(tokens[0]).phase, 'done');
+  assert.match(w.co._state().lastError, /not spent on chain/);
+  // then it really lands (a later pass): recorded with the chain's transaction
+  await signAll(w, tokens, [0, 1, 2, 3]);
+  w.state.relay = async (job) => ({ status: 'settled', txHash: land(w, job, undefined, '0x' + 'cd'.repeat(32)) });
+  await w.co.tick();
+  assert.equal(w.co.orderView(tokens[0]).result.txHash, '0x' + 'cd'.repeat(32));
+});
+
+test('IMD2 12: the server refuses to start with MIN_ORDERS under 3 or MAX_IMPACT_BPS at the page\'s 1500', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const run = (extra) => spawnSync(process.execPath, [fileURLToPath(new URL('./coordinator-server.mjs', import.meta.url))], { env: { ...process.env, RPC: 'http://127.0.0.1:1', RELAY: 'http://127.0.0.1:1', PORT: '0', ...extra }, encoding: 'utf8', timeout: 10_000 });
+  for (const [env, msg] of [[{ MIN_ORDERS: '2' }, /MIN_ORDERS must be 3/], [{ MIN_ORDERS: '1' }, /MIN_ORDERS/], [{ MAX_IMPACT_BPS: '1500' }, /MAX_IMPACT_BPS/]]) {
+    const r = run(env);
+    assert.equal(r.status, 1); assert.match(r.stderr, msg);
+  }
 });
