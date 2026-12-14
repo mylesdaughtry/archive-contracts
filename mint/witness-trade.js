@@ -556,7 +556,9 @@ export function makeWitnessTrade({ chainId = 1, pool: poolAddress, relayBase, rp
   // models the page's minimum from the same read the page uses, and nobody else can change it)
   const joinCtx = (roundId, asset, cx, cy, owner, value, at = null) => pool.intentContext(JOIN_TAG, chainBindingHex(), asset, roundId, [[cx, cy, owner]],
     at ? [BigInt(value), BigInt(at.reserveA), BigInt(at.reserveB)] : [BigInt(value)]);
-  const RESERVE = /^[1-9]\d{0,39}$/;
+  // (u64, the pool's own width: the signature binds each reserve as 8 bytes, so a wider value would pass as its low 8)
+  const RESERVE_RE = /^[1-9]\d{0,19}$/;
+  const RESERVE = { test: (x) => RESERVE_RE.test(String(x)) && BigInt(x) < (1n << 64n) };
   /// The fee-clearing price of a one-direction batch whose inputs net of fees total `total` (pool units of the input asset).
   function batchPrice(side, total, reserveA, reserveB) {
     const inAsset = sideAsset(side);
@@ -886,13 +888,34 @@ export function makeWitnessTrade({ chainId = 1, pool: poolAddress, relayBase, rp
     for (const n of found) if (!spent || !(await spent(n.nullifier))) out.push({ ...n, value: BigInt(n.value), blinding: beHex(n.blinding), block: n.block ?? blockOf.get(lc(n.leaf)) ?? null });
     return out;
   }
+  /// A round order's output note, rebuilt from what a page kept of it (nothing secret: { anchor, asset, value, cx, cy,
+  /// leaf }) and the wallet key: its keys come from the input note's anchor, so it is found whatever memo the batch
+  /// carried (the memo is not under the order's signature). null if the record does not match this wallet.
+  function keptNote(walletPriv, rec) {
+    try {
+      const k = deriveOutput(walletPriv, rec.anchor, 'swapOut', 0);
+      const owner = pool.nkToOwner(k.nk);
+      const leaf = pool.leaf(rec.asset, rec.cx, rec.cy, owner);
+      if (lc(leaf) !== lc(rec.leaf)) return null;
+      return noteOut({ value: rec.value, blinding: k.blindingHex, secret: k.nk, asset: rec.asset, owner, cx: rec.cx, cy: rec.cy }, leaf);
+    } catch { return null; }
+  }
   /// What this wallet holds in the market: its unspent WIT, tETH and LP-share notes, with totals (pool units and wei).
   /// Reads LeavesInserted from `fromBlock` (or takes `events`) and checks each note's nullifier in the pool's storage.
-  async function witBalance({ walletPriv, fromBlock = 0, toBlock = 'latest', events = null, spent = null } = {}) {
+  /// `kept`: round outputs a page recorded (keptNote), counted when on chain and unspent, as the memo scan may miss them.
+  async function witBalance({ walletPriv, fromBlock = 0, toBlock = 'latest', events = null, spent = null, kept = [] } = {}) {
     const evs = events || (await getLogs({ topics: [T_LEAVES], fromBlock, toBlock })).flatMap(decodeLeaves);
     const notes = await notesIn({ walletPriv, events: evs, spent: spent || nullifierSpent });
+    const at = new Map(evs.map((e) => [lc(e.leaf), e]));
+    const keep = new Set([lc(M.ethAsset), lc(M.witAsset), lc(lpAsset)]);
+    for (const rec of kept || []) {
+      const n = keptNote(walletPriv, rec);
+      if (!n || !keep.has(lc(n.asset)) || !at.has(lc(n.leaf)) || notes.some((x) => lc(x.leaf) === lc(n.leaf))) continue;
+      if (await (spent || nullifierSpent)(n.nullifier)) continue;
+      notes.push({ ...n, block: at.get(lc(n.leaf)).block ?? null, kept: true });
+    }
     const group = (asset, scale) => { const ns = notes.filter((n) => lc(n.asset) === lc(asset)); const value = ns.reduce((t, n) => t + n.value, 0n); return { value, wei: scale == null ? null : value * BigInt(scale), notes: ns }; };
-    return { wit: group(M.witAsset, M.witUnitScale), eth: group(M.ethAsset, M.ethUnitScale), lp: group(lpAsset, null) };
+    return { wit: group(M.witAsset, M.witUnitScale), eth: group(M.ethAsset, M.ethUnitScale), lp: group(lpAsset, null), seen: new Set(at.keys()) };
   }
   async function nullifierSpent(nullifier) {
     const slot = '0x' + hex(keccak_256(hexToBytes(word(nullifier) + word(BigInt(NULLIFIER_SLOT)))));
@@ -1043,7 +1066,7 @@ export function makeWitnessTrade({ chainId = 1, pool: poolAddress, relayBase, rp
     identity, chainBindingHex, deriveOutput, noteAnchor, noteFacts, wrapCalldata, approveCalldata,
     readPool, poolMinted, nextWrapIndex, quoteBuy, quoteSell,
     seedPool, buy, buildWrap, buildWrapSwap, swapNote, swapNotes, merge, sell, unwrap,
-    notesIn, witBalance, nullifierSpent, submit, settle, quoteRelayFees, checkTippedDeposit, tippedWrapCalldata,
+    notesIn, witBalance, keptNote, nullifierSpent, submit, settle, quoteRelayFees, checkTippedDeposit, tippedWrapCalldata,
     orderTicket, checkTicket, signOrder, checkSignedOrder, assembleSwap, settleBatch, orderLanded, batchPrice, batchOut, marginalOut, batchImpactBps, chainTime,
   };
 }

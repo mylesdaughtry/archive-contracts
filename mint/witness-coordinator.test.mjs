@@ -68,7 +68,7 @@ function world({ values, side = 'buy', reserves = { init: true, reserveA: 330_00
     settleBatch: async (job, opts) => { state.sent.push({ job, opts }); return state.relay(job); },
   };
   const logs = [];
-  const co = makeCoordinator({ trade, records, chain, side, minOrders: 3, maxOrders: 8, joinMs: 60_000, signMs: 30_000, now: () => clock.ms, log: (m) => logs.push(m), pause: async () => {}, ...coOpts });
+  const co = makeCoordinator({ trade, records, chain, side, minOrders: 3, maxOrders: 8, joinMs: 60_000, signMs: 30_000, now: () => clock.ms, log: (m) => logs.push(m), pause: async () => {}, verifyMsPerSec: 1e9, ...coOpts });
   return { co, notes, clock, state, logs, T, trade };
 }
 // a buyer's browser: join, then sign whatever the coordinator shows
@@ -475,10 +475,11 @@ test('live #2: a page told "out" after signing waits out the signed deadline bef
 test('live #3: the deadline is never more than 28 minutes out', async () => {
   for (const extra of [0, 1, 120, 300, 599]) {
     const w = world({ values: V4 });
-    w.clock.ms += extra * 1000;
+    w.clock.chainSecs += extra; w.clock.ms += extra * 1000; // (the deadline is from the chain's clock)
     await toSign(w);
     const snap = w.co._state().snapshot;
     assert.ok(Number(snap.deadline) - w.clock.chainSecs <= 1680, `${Number(snap.deadline) - w.clock.chainSecs}`);
+    if (extra === 120) assert.equal(Number(snap.deadline) - w.clock.chainSecs, 1680, 'rounded up, then held under 28 minutes');
     assert.ok(Number(snap.deadline) - w.clock.chainSecs >= 900);
   }
 });
@@ -1009,20 +1010,21 @@ test('IMD2 2: a pool pushed between joining and pricing is refused: the coordina
   for (const r of res) assert.match(r.why, /price moved more than 14.5% from when you joined/);
   assert.equal(w.state.sent.length, 0, 'nothing signed, nothing sent');
   assert.equal(w.co._strikes.size, 0, 'taken out by the coordinator: no page declined, nobody struck');
-  // and a page that read the price at joining differently from the coordinator: its ticket carries its read, so the
-  // coordinator takes it out on that read (no decline, no strike) rather than leaving the page to refuse
+  // and a page that read the pool tighter than it is (a stale or pushed read): the coordinator turns that join away
+  // ("try again"), the page reads again and joins on the pool as it is, and the round settles (no decline, no strike)
   const w3 = world({ values: tenth(4), co: SERVER });
   await w3.co.tick();
-  const T3 = pageTrade(w3);
-  T3.readPool = async () => (w3.co.publicView().count < 1 ? { init: true, reserveA: 300_000_000n, reserveB: 720_000_000_000_000n } : w3.trade.readPool());
-  const p3 = pageOf(w3, 0, { trade: T3 });
-  for (let k = 0; k < 200 && w3.co.publicView().count < 1; k++) await sleep(5);
-  const o3 = await joinAll(w3, [1, 2, 3]);
-  w3.clock.ms += 121_000; await w3.co.tick();
-  const r3 = await p3;
-  assert.equal(r3.status, 'out'); assert.match(r3.why, /price moved more than 14.5% from when you joined/);
+  const T3 = pageTrade(w3); let reads = 0;
+  T3.readPool = async () => (reads++ < 1 ? { init: true, reserveA: 300_000_000n, reserveB: 720_000_000_000_000n } : w3.trade.readPool());
+  const seen = [];
+  const f3 = fetchFor(w3.co), fetch3 = async (url, init) => { const r = await f3(url, init); if (/\/join$/.test(url) && !r.ok) seen.push((await r.json()).error); return { ...r, json: async () => (r.ok ? r.json() : { error: seen.at(-1) }) }; };
+  const p3 = pageOf(w3, 0, { trade: T3, fetchImpl: fetch3 });
+  for (let k = 0; k < 400 && w3.co.publicView().count < 1; k++) await sleep(5);
+  assert.match(seen[0] || '', /moved since your page read it/);
+  const o3 = [1, 2, 3].map((i) => pageOf(w3, i));
+  const r3 = await drive(w3, [p3, ...o3], { stepMs: 31_000 });
+  assert.deepEqual(r3.map((r) => r.status), ['settled', 'settled', 'settled', 'settled']);
   assert.equal(w3.co._strikes.size, 0);
-  void o3;
   // control: the same pool not pushed settles (and a price that rose since joining is no reason to refuse)
   const w2 = world({ values: tenth(4), co: SERVER });
   await w2.co.tick();
@@ -1261,7 +1263,7 @@ test('IMD2 12: the server refuses to start with MIN_ORDERS under 3 or MAX_IMPACT
   const { spawnSync } = await import('node:child_process');
   const { fileURLToPath } = await import('node:url');
   const run = (extra) => spawnSync(process.execPath, [fileURLToPath(new URL('./coordinator-server.mjs', import.meta.url))], { env: { ...process.env, RPC: 'http://127.0.0.1:1', RELAY: 'http://127.0.0.1:1', PORT: '0', ...extra }, encoding: 'utf8', timeout: 10_000 });
-  for (const [env, msg] of [[{ MIN_ORDERS: '2' }, /MIN_ORDERS must be 3/], [{ MIN_ORDERS: '1' }, /MIN_ORDERS/], [{ MAX_IMPACT_BPS: '1500' }, /MAX_IMPACT_BPS/]]) {
+  for (const [env, msg] of [[{ MIN_ORDERS: '3' }, /MIN_ORDERS must be 4/], [{ MIN_ORDERS: '2' }, /MIN_ORDERS must be 4/], [{ MIN_ORDERS: '1' }, /MIN_ORDERS/], [{ MAX_IMPACT_BPS: '1500' }, /MAX_IMPACT_BPS/]]) {
     const r = run(env);
     assert.equal(r.status, 1); assert.match(r.stderr, msg);
   }
@@ -1460,6 +1462,7 @@ test('IMD3 3: leaves queued while pricing are applied before the fit and bar the
   const pass = passOf(w).map((t) => lc(t.leaf));
   assert.deepEqual(pass.sort(), [4, 5, 6, 7].map((i) => lc(w.notes[i].leaf)).sort(), 'the honest four are priced');
   await assert.rejects(w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid }), { source: '6.6.6.0' }), /declined|not taking orders/);
+  for (const i of [0, 1, 2, 3]) assert.ok(w.co._state().declined.has(lc(w.notes[i].leaf)), 'the leavers are barred from this round');
   assert.equal(w.co._strikes.size, 0);
 });
 
@@ -1571,24 +1574,35 @@ test('IMD3 9: tickets past the cap wait as standby; when the ones that filled it
 
 // ---- IMD 2804cd4 (job 304035ca): no ticket's minimum holds a round back; Leave reaches a join still being checked ----
 
-test('IMD4 1: one ticket with a tight signed pool read (crafted) no longer holds every later ticket on standby: it waits, the rest price', async () => {
-  const w = world({ values: Array(5).fill(10_000_000n), co: SERVER });
-  await w.co.tick();
-  const rid = w.co.publicView().roundId, r = w.state.reserves, T = w.trade;
-  const net = w.notes[0].value - FEE;
-  const cp = T.batchPrice('buy', net, r.reserveA, r.reserveB), got = T.batchOut('buy', net, cp.priceNum, cp.priceDen) * 10000n;
+const tightRead = (w, net, total) => { // the largest reserveB at which a page holding `net` still signs a round of `total`
+  const r = w.state.reserves, T = w.trade;
+  const cp = T.batchPrice('buy', total, r.reserveA, r.reserveB), got = T.batchOut('buy', net, cp.priceNum, cp.priceDen) * 10000n;
   let lo = r.reserveB, hi = r.reserveB * 2n;
   while (lo < hi) { const m = (lo + hi + 1n) / 2n; if (got >= T.marginalOut('buy', net, r.reserveA, m) * 8550n) lo = m; else hi = m - 1n; }
-  await w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid, pool: { reserveA: r.reserveA, reserveB: lo } }), { source: '6.6.6.6' });
-  for (let i = 1; i <= 4; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.0.${i}` });
-  for (let n = 0; n < 10 && w.co.publicView().phase === 'join'; n++) { w.clock.ms += 121_000; await w.co.tick(); }
-  assert.equal(w.co.publicView().phase, 'sign');
-  const pass = passOf(w).map((t) => lc(t.leaf));
-  assert.deepEqual(pass.sort(), [1, 2, 3, 4].map((i) => lc(w.notes[i].leaf)).sort());
-  const blocker = [...w.co._state().tickets.values()].find((t) => lc(t.leaf) === lc(w.notes[0].leaf));
-  assert.equal(w.co.orderView(blocker.token).standby, true, 'the tight ticket waits');
-  for (const t of passOf(w)) assert.ok(pageWould(w, t, w.co._state().snapshot));
-  assert.equal(w.co._strikes.size, 0);
+  return { reserveA: r.reserveA, reserveB: lo };
+};
+const leavesOf = (w, ids) => ids.map((i) => lc(w.notes[i].leaf)).sort();
+// a ticket's held read set as if the market had moved since it joined (a read the coordinator would no longer take at
+// join; fit() must cope with it all the same)
+const holdRead = (w, i, pool) => { w.co._state().tickets.get(lc(w.notes[i].leaf)).joinPool = pool; };
+
+test('IMD4 1 / IMD5: a signed pool read tighter than the pool now is turned away at join (try again), and a reloaded page cannot tighten its held read past it either', async () => {
+  const w = world({ values: Array(5).fill(10_000_000n), co: SERVER });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId, net = w.notes[0].value - FEE;
+  const tp = tightRead(w, net, net);
+  await assert.rejects(w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid, pool: tp }), { source: '6.6.6.6' }), /moved since your page read it; try again in a moment/);
+  assert.equal(w.co.publicView().count, 0);
+  // a read a little off (a block behind) is taken
+  const near = { reserveA: w.state.reserves.reserveA, reserveB: w.state.reserves.reserveB * 1005n / 1000n };
+  const tk = await w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid, pool: near }), { source: '6.6.6.6' });
+  assert.ok(tk.token);
+  // re-sending the ticket with a tight read: refused, the held read stays; a looser one is taken
+  await assert.rejects(w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid, pool: tp }), { probe: true }), /moved since your page read it/);
+  assert.deepEqual(w.co._state().tickets.get(lc(w.notes[0].leaf)).joinPool, near);
+  const loose = { reserveA: w.state.reserves.reserveA, reserveB: w.state.reserves.reserveB * 9n / 10n };
+  assert.equal((await w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid, pool: loose }), { probe: true })).token, tk.token);
+  assert.deepEqual(w.co._state().tickets.get(lc(w.notes[0].leaf)).joinPool, loose);
 });
 
 test('IMD4 1: honest, no attacker: a page that joined before a market move waits, and the ones that joined after price (any move)', async () => {
@@ -1606,25 +1620,6 @@ test('IMD4 1: honest, no attacker: a page that joined before a market move waits
     for (const t of passOf(w)) assert.ok(pageWould(w, t, snap), `${X}: every page in the pass signs`);
     assert.equal(w.co._strikes.size, 0);
   }
-});
-
-test('IMD4 1: a tight ticket that still fits a minOrders round waits only if that lets a bigger round price; equal minimums keep join order', async () => {
-  // a tight ticket early in a crowd: without it, all 8 fit; with it, the round stops at a few
-  const w = world({ values: tenth(8), co: { minOrders: 4, maxOrders: 32, maxImpactBps: 1400 } });
-  await w.co.tick();
-  const rid = w.co.publicView().roundId, r = w.state.reserves, T = w.trade;
-  const net = w.notes[0].value - FEE, four = 4n * net;
-  const cp = T.batchPrice('buy', four, r.reserveA, r.reserveB), got = T.batchOut('buy', net, cp.priceNum, cp.priceDen) * 10000n;
-  let lo = r.reserveB, hi = r.reserveB * 2n; // its page signs a round of 4, no bigger
-  while (lo < hi) { const m = (lo + hi + 1n) / 2n; if (got >= T.marginalOut('buy', net, r.reserveA, m) * 8550n) lo = m; else hi = m - 1n; }
-  await w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid, pool: { reserveA: r.reserveA, reserveB: lo } }), { source: '6.6.6.6' });
-  for (let i = 1; i < 8; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.${i}.1` });
-  w.clock.ms += 61_000; await w.co.tick();
-  const snap = w.co._state().snapshot;
-  assert.ok(snap, 'priced');
-  assert.ok(!passOf(w).some((t) => lc(t.leaf) === lc(w.notes[0].leaf)), 'the tight ticket waits: without it the round is bigger');
-  assert.ok(snap.count > 4, `${snap.count}`);
-  for (const t of passOf(w)) assert.ok(pageWould(w, t, snap));
 });
 
 test('IMD4 2: Leave while a slow join is still being checked: the withdraw marks the note, the join is refused when it finishes, nobody struck', async () => {
@@ -1672,4 +1667,854 @@ test('IMD4 2: the withdraw is asked until answered: busy answers and a rate limi
   assert.equal(refusals, -1, 'asked past the three refusals');
   assert.equal(w.co.publicView().count, 0, 'the join that went in was left by its token');
   assert.equal(w.co._strikes.size, 0);
+});
+
+// ---- IMD 8093c10 (job 4c894d92): an exact fit, bounded reads, the withdraw and Leave paths, the fee while waiting ----
+
+test('IMD5 1a: two tight tickets joined first do not hold the round: they wait, the rest price', async () => {
+  const w = world({ values: Array(8).fill(1_000_000n), co: SERVER });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId, net = w.notes[0].value - FEE, tp = tightRead(w, net, net);
+  for (let i = 0; i < 8; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: i < 2 ? '6.6.6.6' : `10.0.0.${i}` });
+  holdRead(w, 0, tp); holdRead(w, 1, tp);
+  w.clock.ms += 121_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'sign');
+  assert.deepEqual(passOf(w).map((t) => lc(t.leaf)).sort(), leavesOf(w, [2, 3, 4, 5, 6, 7]));
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('IMD5 1b: tight tickets behind an honest one do not hold the round either', async () => {
+  const w = world({ values: [1_000_000n, 5_000_000n, 5_000_000n, ...Array(6).fill(1_000_000n)], co: SERVER });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId;
+  for (let i = 0; i < 9; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.0.${i}` });
+  const big = w.notes[1].value - FEE, tp = tightRead(w, big, big + 987_000n + 493_500n);
+  holdRead(w, 1, tp); holdRead(w, 2, tp);
+  w.clock.ms += 121_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'sign');
+  const snap = w.co._state().snapshot;
+  assert.ok(snap.count >= 7, `${snap.count}`);
+  for (const t of passOf(w)) assert.ok(pageWould(w, t, snap));
+});
+
+test('IMD5 1c: honest: two (or three) pages that joined before a market move wait; the pages that joined after it price on the first window', async () => {
+  for (const [X, old] of [[348_000_000n, 2], [350_000_000n, 2], [352_000_000n, 2], [346_000_000n, 3]]) {
+    const w = world({ values: tenth(8), co: SERVER });
+    await w.co.tick();
+    const rid = w.co.publicView().roundId;
+    for (let i = 0; i < old; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid, pool: { ...w.state.reserves } }), { source: `10.0.0.${i}` });
+    w.state.reserves = { reserveA: X, reserveB: rBAt(X) };
+    for (let i = old; i < 8; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid, pool: { ...w.state.reserves } }), { source: `10.0.0.${i}` });
+    w.clock.ms += 121_000; await w.co.tick();
+    assert.equal(w.co.publicView().phase, 'sign', `${X}/${old}`);
+    const snap = w.co._state().snapshot;
+    assert.ok(snap.count >= 4);
+    for (const t of passOf(w)) assert.ok(pageWould(w, t, snap), `${X}/${old}`);
+  }
+});
+
+test('IMD5 1d: four tickets tight to a round of exactly themselves (and one tight to alone) do not take the round from seven others', async () => {
+  const w = world({ values: Array(12).fill(1_000_000n), co: SERVER });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId, net = w.notes[0].value - FEE;
+  for (let i = 0; i < 12; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: i < 4 ? '6.6.6.6' : i === 4 ? '6.6.6.7' : `10.0.0.${i}` });
+  for (const i of [0, 1, 2, 3]) holdRead(w, i, tightRead(w, net, 4n * net));
+  holdRead(w, 4, tightRead(w, net, net));
+  w.clock.ms += 121_000; await w.co.tick();
+  const pass = passOf(w).map((t) => lc(t.leaf));
+  assert.ok(pass.length >= 7, `${pass.length}`);
+  for (const i of [5, 6, 7, 8, 9, 10, 11]) assert.ok(pass.includes(lc(w.notes[i].leaf)), `honest ${i} priced`);
+  assert.ok(!pass.includes(lc(w.notes[4].leaf)), 'the one tight to alone is gone or waits');
+});
+
+test('IMD5 1: a ticket no round of minOrders could ever take leaves (no strike), so it can not hold a place', async () => {
+  const w = world({ values: Array(5).fill(1_000_000n), co: SERVER });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId, net = w.notes[0].value - FEE;
+  for (let i = 0; i < 5; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.0.${i}` });
+  holdRead(w, 0, tightRead(w, net, net)); // signs alone, nothing bigger
+  const tok0 = w.co._state().tickets.get(lc(w.notes[0].leaf)).token;
+  w.clock.ms += 121_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'sign');
+  assert.equal(w.co.orderView(tok0).phase, 'out');
+  assert.match(w.co.orderView(tok0).why, /price moved/);
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('IMD5 2: a large ticket from before a market move does not keep four that fit from pricing', async () => {
+  const P0 = { reserveA: 330_000_000n, reserveB: 660_000_000_000_000n }, P1 = { reserveA: 350_000_000n, reserveB: rBAt(350_000_000n) };
+  const w = world({ values: [7_000_000n, 2_800_000n, 3_500_000n, 2_800_000n, 2_800_000n], co: SERVER });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId;
+  const join = (i, pool) => w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid, pool: { ...pool } }), { source: `10.0.0.${i}` });
+  await join(0, P0); await join(1, P0);
+  w.state.reserves = { ...P1 };
+  await join(2, P1); await join(3, P1); await join(4, P1);
+  w.clock.ms += 121_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'sign');
+  assert.deepEqual(passOf(w).map((t) => lc(t.leaf)).sort(), leavesOf(w, [1, 2, 3, 4]));
+  for (const t of passOf(w)) assert.ok(pageWould(w, t, w.co._state().snapshot));
+});
+
+test('IMD5 fit: the pass is the largest set of tickets that would all sign together (checked against every subset, random rounds)', async () => {
+  let seed = 7; const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  const T = buyerTrade();
+  // the coordinator's own test of a set: under the cap, and every page's minimum (0.5% inside its 15%) met at its
+  // held read and at the pool now
+  const signsAll = (w, set) => {
+    if (!set.length) return true;
+    const r = w.state.reserves, total = set.reduce((x, t) => x + t.amountIn - FEE, 0n);
+    if (T.batchImpactBps('buy', total, r.reserveA, r.reserveB) > 1200) return false;
+    const cp = T.batchPrice('buy', total, r.reserveA, r.reserveB);
+    return set.every((t) => {
+      const n = t.amountIn - FEE, got = T.batchOut('buy', n, cp.priceNum, cp.priceDen) * 10000n;
+      return got >= T.marginalOut('buy', n, r.reserveA, r.reserveB) * 8550n && got >= T.marginalOut('buy', n, t.joinPool.reserveA, t.joinPool.reserveB) * 8550n;
+    });
+  };
+  let priced = 0;
+  for (let run = 0; run < 40; run++) {
+    const k = 6 + rnd(6);
+    const w = world({ values: Array.from({ length: k }, () => BigInt(1_000_000 + rnd(8) * 1_000_000)), co: SERVER });
+    await w.co.tick();
+    const rid = w.co.publicView().roundId;
+    for (let i = 0; i < k; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.${run}.0.${i}` });
+    for (let i = 0; i < k; i++) if (rnd(2) === 0) { const n = w.notes[i].value - FEE; holdRead(w, i, tightRead(w, n, n * BigInt(1 + rnd(6)))); }
+    const ts = [...w.co._state().tickets.values()];
+    let best = 0;
+    for (let m = 1; m < 1 << ts.length; m++) { const set = ts.filter((_, i) => m & (1 << i)); if (set.length > best && signsAll(w, set)) best = set.length; }
+    w.clock.ms += 121_000; await w.co.tick();
+    const snap = w.co._state().snapshot;
+    if (best < 4) { assert.ok(!snap, `run ${run}: no set of 4 signs, so no pass`); continue; }
+    assert.ok(snap, `run ${run}: a set of ${best} would sign, so the round prices`);
+    priced++;
+    assert.equal(passOf(w).length, best, `run ${run}: the pass is the largest set`);
+    assert.ok(signsAll(w, passOf(w)), `run ${run}: every page in the pass signs`);
+  }
+  assert.ok(priced >= 10, `${priced} rounds priced`);
+});
+
+test('IMD5 3: a withdraw of a note already in marks it too: a later copy of the same join is refused', async () => {
+  const w = world({ values: V4, co: { minOrders: 3 } });
+  await w.co.tick();
+  const T0 = w.T.orderTicket({ note: w.notes[0], roundId: w.co.publicView().roundId });
+  await w.co.join(T0, { source: 'page' });
+  const wd = await w.co.join(T0, { source: 'page', probe: true, withdraw: true });
+  w.co.leave(wd.token);
+  await assert.rejects(w.co.join(T0, { source: 'page' }), /left this round/);
+  assert.equal(w.co.publicView().count, 0);
+});
+
+test('IMD5 4: the withdraw asks again after a proxy error page (502) or an answer that is not one', async () => {
+  for (const bad of [() => new Response('<html>502 Bad Gateway</html>', { status: 502 }), () => new Response('null', { status: 200 })]) {
+    const w = world({ values: V4, co: { minOrders: 3 } });
+    await w.co.tick();
+    const ctl = new AbortController(), base = fetchFor(w.co);
+    let slow = true, joined = null, once = true, asks = 0;
+    w.state.hooks.spent = async () => { if (slow) { slow = false; await sleep(800); } };
+    const fetchImpl = async (url, init) => {
+      if (/\/join$/.test(url) && /"withdraw":true/.test(init.body)) { asks++; if (once) { once = false; return bad(); } }
+      if (/\/join$/.test(url) && !/"probe":true/.test(init.body)) { joined = base(url, init); await sleep(10); ctl.abort(); throw Object.assign(new Error('aborted'), { name: 'AbortError' }); }
+      return base(url, init);
+    };
+    const res = await pageOf(w, 0, { fetchImpl, signal: ctl.signal, pollMs: 2 });
+    assert.equal(res.status, 'out');
+    assert.ok(asks >= 2, 'asked again');
+    assert.match(String((await (await joined).json()).error || ''), /left this round/);
+    assert.equal(w.co.publicView().count, 0);
+  }
+});
+
+test('IMD5 5: the withdraw of a ticket for a round that is over stops at once (no five minutes of asks)', async () => {
+  const w = world({ values: V4, co: { minOrders: 3 } });
+  await w.co.tick();
+  const ctl = new AbortController(), base = fetchFor(w.co);
+  let asks = 0, release;
+  const held = new Promise((ok) => { release = ok; });
+  const fetchImpl = async (url, init) => {
+    if (/\/join$/.test(url) && /"withdraw":true/.test(init.body)) asks++;
+    if (/\/join$/.test(url) && !/"probe":true/.test(init.body)) { await held; ctl.abort(); throw Object.assign(new Error('aborted'), { name: 'AbortError' }); }
+    return base(url, init);
+  };
+  const p = pageOf(w, 0, { fetchImpl, signal: ctl.signal, pollMs: 2000 });
+  await sleep(20);
+  const tokens = await joinAll(w, [1, 2, 3]);
+  w.clock.ms += 61_000; await w.co.tick();
+  await signAll(w, tokens, [1, 2, 3]); await w.co.tick();
+  assert.equal(w.co._history()[0].result.status, 'settled');
+  const t0 = Date.now(); release();
+  const res = await p;
+  assert.equal(res.status, 'out');
+  assert.equal(asks, 1);
+  assert.ok(Date.now() - t0 < 1500, `${Date.now() - t0} ms`);
+});
+
+test('IMD5 6: Leave on a reloaded page while its probe is out (or before it) still leaves its ticket: a decline, no strike', async () => {
+  for (const when of ['probe', 'round']) {
+    const w = world({ values: V4, co: { minOrders: 3 } });
+    const tokens = await toSign(w);
+    await signAll(w, tokens.slice(1), [1, 2, 3]);
+    const ctl = new AbortController(), base = fetchFor(w.co);
+    let cut = false;
+    const fetchImpl = async (url, init = {}) => {
+      if (!cut && ((when === 'probe' && /\/join$/.test(url) && /"probe":true/.test(init.body) && !/withdraw/.test(init.body)) || (when === 'round' && /\/round$/.test(url)))) {
+        cut = true; ctl.abort(); throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      }
+      return base(url, init);
+    };
+    const res = await pageOf(w, 0, { fetchImpl, signal: ctl.signal, pollMs: 2 });
+    assert.equal(res.status, 'out', when);
+    assert.notEqual(w.co.orderView(tokens[0]).phase, 'sign', `${when}: the ticket was left`);
+    w.clock.ms += 31_000; await w.co.tick();
+    assert.equal(w.co._strikes.size, 0, when);
+  }
+});
+
+test('IMD5 7: withdraw marks are capped', async () => {
+  const w = world({ values: V4, co: { minOrders: 3 } });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId;
+  for (let i = 0; i < 10_050; i++) w.co._state().withdrawn.add('0x' + i.toString(16).padStart(64, '0'));
+  const note = { ...w.T.buildWrap({ walletPriv: WALLETS[0], amountWei: 1_000_000n * E, index: 999 }).note, block: 1 };
+  await w.co.join(w.T.orderTicket({ note, roundId: rid }), { probe: true, withdraw: true });
+  assert.ok(w.co._state().withdrawn.size <= 10_000);
+  assert.ok(w.co._state().withdrawn.has(lc(note.leaf)), 'the newest mark is kept');
+});
+
+test('IMD5 8: a round waiting with tickets that do not fit together still re-reads its fee each window', async () => {
+  const w = world({ values: tenth(4), co: SERVER });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId;
+  for (let i = 0; i < 4; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid, pool: { ...w.state.reserves } }), { source: `10.0.0.${i}` });
+  w.state.reserves = { reserveA: 350_000_000n, reserveB: rBAt(350_000_000n) };
+  w.clock.ms += 121_000; await w.co.tick();
+  w.state.fee = 6_500n;
+  for (let k = 0; k < 3; k++) { w.clock.ms += 121_000; await w.co.tick(); }
+  assert.equal(w.co.publicView().fee, 6_500n);
+});
+
+test('IMD5 9: a ticket with an order in an open send is fitted like any other: its minimum does not keep later tickets out', async () => {
+  const w = world({ values: Array(10).fill(1_000_000n), co: SERVER });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId;
+  for (let i = 0; i < 4; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.0.${i}` });
+  const tok = (i) => w.co._state().tickets.get(lc(w.notes[i].leaf)).token;
+  w.clock.ms += 121_000; await w.co.tick();
+  w.state.relay = async () => ({ status: 'failed', error: 'prover down' });
+  for (let k = 0; k < 6 && w.co.publicView().phase === 'sign'; k++) { await signAll(w, [0, 1, 2, 3].map(tok), [0, 1, 2, 3]); await w.co.tick(); }
+  assert.equal(w.co.publicView().phase, 'join', 'back to taking orders, its sends still open');
+  assert.ok(w.co._state().attempts.some((a) => !a.done && !a.stale));
+  const net = w.notes[0].value - FEE;
+  holdRead(w, 0, tightRead(w, net, 4n * net)); // (as a re-sent read would have set it before the bound)
+  for (let i = 4; i < 10; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.0.${i}` });
+  w.state.relay = async (job) => ({ status: 'settled', txHash: w.state.landJob(job) });
+  w.clock.ms += 121_000; await w.co.tick();
+  const snap = w.co._state().snapshot;
+  assert.ok(snap);
+  assert.ok(snap.count >= 9, `${snap.count}: the tight pending ticket waits, the rest price`);
+  for (const t of passOf(w)) assert.ok(pageWould(w, t, snap));
+  assert.equal(w.co._strikes.size, 0);
+});
+
+// ---- internal 20-agent audit of the 8093c10 fixes (2026-12-14) ----
+
+test('AUD gone: queued leavers at pricing leave a lone honest ticket in place, waiting', async () => {
+  const w = world({ values: Array(4).fill(10_000_000n), co: SERVER });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId;
+  const honest = (await w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid }), { source: '10.0.0.1' })).token;
+  const atk = [];
+  for (const i of [1, 2, 3]) atk.push((await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: '6.6.6.6' })).token);
+  let once = true;
+  w.state.hooks.witness = async () => { if (once) { once = false; for (const t of atk) w.co.leave(t); } };
+  w.clock.ms += 121_000; await w.co.tick();
+  const v = w.co.orderView(honest);
+  assert.equal(v.phase, 'join', `honest ticket ejected: ${v.why}`);
+  assert.equal(w.co._strikes.size, 0);
+});
+test('AUD gone: small honest notes, one leaves during pricing: the other three wait', async () => {
+  const w = world({ values: Array(4).fill(150_000n), co: SERVER });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId; const toks = [];
+  for (const i of [0, 1, 2, 3]) toks.push((await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.0.${i}` })).token);
+  let once = true;
+  w.state.hooks.witness = async () => { if (once) { once = false; w.co.leave(toks[3]); } };
+  w.clock.ms += 121_000; await w.co.tick();
+  for (const t of toks.slice(0, 3)) { const v = w.co.orderView(t); assert.equal(v.phase, 'join', `ejected: ${v.why}`); }
+});
+test('AUD withdraw: withdraw of a note already in is answered with its token at once; left, no strike', async () => {
+  const w = world({ values: V4, co: { minOrders: 3 } }); await w.co.tick();
+  const rid = w.co.publicView().roundId, P0 = { ...w.state.reserves };
+  await w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid, pool: P0 }), { source: '10.0.0.0' });
+  const P1 = { reserveA: P0.reserveA, reserveB: P0.reserveB * 103n / 100n }, P2 = { reserveA: P0.reserveA, reserveB: P1.reserveB * 100n / 102n };
+  w.state.reserves = { ...P1 };
+  const ctl = new AbortController(), base = fetchFor(w.co); let withdraws = 0;
+  const fetchImpl = async (url, init = {}) => {
+    if (/\/join$/.test(url) && /"probe":true/.test(init.body) && !/withdraw/.test(init.body)) { w.state.reserves = { ...P2 }; ctl.abort(); throw Object.assign(new Error('aborted'), { name: 'AbortError' }); }
+    if (/\/join$/.test(url) && /withdraw/.test(init.body)) withdraws++;
+    return base(url, init); };
+  const res = await pageOf(w, 0, { fetchImpl, signal: ctl.signal, pollMs: 2 });
+  assert.match(res.why, /you left the round/); assert.equal(withdraws, 1);
+  assert.ok(!w.co._state().tickets.has(lc(w.notes[0].leaf)));
+  assert.equal(w.co._strikeCount('owner:' + lc(w.notes[0].owner)) ?? 0, 0);
+});
+
+test('AUD server: a request target that does not parse is a 400; the process stays up', async () => {
+  const net = await import('node:net');
+  const { spawn } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const port = 18000 + Math.floor(Math.random() * 2000);
+  const p = spawn(process.execPath, [fileURLToPath(new URL('./coordinator-server.mjs', import.meta.url))], { env: { ...process.env, RPC: 'http://127.0.0.1:1', RELAY: 'http://127.0.0.1:1', PORT: String(port) } });
+  let out = ''; p.stdout.on('data', (c) => { out += c; });
+  let exited = null; p.on('exit', (c) => { exited = c; });
+  try {
+    for (let i = 0; i < 100 && !out.includes('[coordinator] http'); i++) await sleep(50);
+    const raw = (text) => new Promise((ok) => { const s = net.connect(port, '127.0.0.1', () => s.write(text)); let d = ''; s.on('data', (c) => { d += c; }); s.on('close', () => ok(d)); s.on('error', () => ok(d)); setTimeout(() => { s.destroy(); ok(d); }, 1500); });
+    for (const target of ['//x:99999/v1/buy/round', '//a@', '//[', '//%5B']) assert.match(await raw(`GET ${target} HTTP/1.1\r\nHost: x\r\n\r\n`), /^HTTP\/1\.1 400/, target);
+    await sleep(200);
+    assert.equal(exited, null, 'still running');
+    assert.equal((await fetch(`http://127.0.0.1:${port}/v1/buy/round`)).status, 200);
+  } finally { p.kill(); await sleep(100); }
+});
+
+test('AUD leave: Leave with a token asks /leave until answered (a 429 or a proxy 502 does not end it); the ticket is left, no strike', async () => {
+  for (const bad of [() => new Response(JSON.stringify({ error: 'too many requests; slow down' }), { status: 429 }), () => new Response('<html>502</html>', { status: 502 })]) {
+    const w = world({ values: V4, co: { minOrders: 3 } });
+    await w.co.tick();
+    const ctl = new AbortController(), base = fetchFor(w.co);
+    let once = true, leaves = 0, joined = false;
+    const fetchImpl = async (url, init = {}) => {
+      if (/\/leave$/.test(url)) { leaves++; if (once) { once = false; return bad(); } }
+      const r = await base(url, init);
+      if (/\/join$/.test(url) && r.ok && !joined) { joined = true; setTimeout(() => ctl.abort(), 5); }
+      return r;
+    };
+    const res = await pageOf(w, 0, { fetchImpl, signal: ctl.signal, pollMs: 2 });
+    assert.equal(res.status, 'out'); assert.match(res.why, /you left the round/);
+    assert.equal(leaves, 2);
+    assert.equal(w.co.publicView().count, 0);
+  }
+});
+
+test('AUD probe: a reloaded page whose probes go unanswered (429s past its retries) asks again, gets its token, signs; no strike', async () => {
+  const w = world({ values: V4, co: { minOrders: 3 } });
+  const tokens = await toSign(w);
+  await signAll(w, tokens.slice(1), [1, 2, 3]);
+  const base = fetchFor(w.co); let refuse = 7;
+  const fetchImpl = async (url, init = {}) => {
+    if (/\/join$/.test(url) && refuse > 0) { refuse--; return new Response(JSON.stringify({ error: 'too many joins; slow down' }), { status: 429 }); }
+    return base(url, init);
+  };
+  const p = pageOf(w, 0, { fetchImpl, pollMs: 2 });
+  for (let k = 0; k < 600 && !w.co._state()?.signed?.has(lc(w.notes[0].leaf)); k++) await sleep(5);
+  assert.ok(w.co._state().signed.has(lc(w.notes[0].leaf)), 'signed after asking again');
+  await w.co.tick();
+  assert.equal((await p).status, 'settled');
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('AUD leave: Leave on a reloaded page before its first /round answer, with the next /round reads failing, still leaves its ticket (no strike)', async () => {
+  for (const bad of [() => new Response('<html>502</html>', { status: 502 }), () => new Response(JSON.stringify({ error: 'too many requests; slow down' }), { status: 429 }), () => { throw new TypeError('fetch failed'); }]) {
+    const w = world({ values: V4, co: { minOrders: 3 } });
+    const tokens = await toSign(w);
+    await signAll(w, tokens.slice(1), [1, 2, 3]);
+    const ctl = new AbortController(), base = fetchFor(w.co);
+    let rounds = 0;
+    const fetchImpl = async (url, init = {}) => {
+      if (/\/round$/.test(url)) { rounds++; if (rounds === 1) { ctl.abort(); throw Object.assign(new Error('aborted'), { name: 'AbortError' }); } if (rounds <= 3) return bad(); }
+      return base(url, init);
+    };
+    const res = await pageOf(w, 0, { fetchImpl, signal: ctl.signal, pollMs: 2 });
+    assert.equal(res.status, 'out');
+    assert.notEqual(w.co.orderView(tokens[0]).phase, 'sign');
+    w.clock.ms += 31_000; await w.co.tick();
+    assert.equal(w.co._strikes.size, 0);
+  }
+});
+
+test('AUD leave: a reloaded page that leaves while its earlier copy\'s order is out does not call the note untouched', async () => {
+  const w = world({ values: V4, co: { minOrders: 3 } });
+  const tokens = await toSign(w);
+  await signAll(w, tokens, [0, 1, 2, 3]);
+  w.state.relay = async () => { throw new Error('relay: timed out'); }; // sent; may still land
+  await w.co.tick();
+  const ctl = new AbortController(), base = fetchFor(w.co);
+  let first = true;
+  const fetchImpl = async (url, init = {}) => { if (first && /\/round$/.test(url)) { first = false; ctl.abort(); throw Object.assign(new Error('aborted'), { name: 'AbortError' }); } return base(url, init); };
+  const res = await pageOf(w, 0, { fetchImpl, signal: ctl.signal, pollMs: 2 });
+  assert.ok(res.status !== 'out' || res.unsure, JSON.stringify(res));
+});
+
+test('AUD fit: a sell-side rounding hole (the k smallest just over the cap, another set of k under it) does not stall the round', async () => {
+  const a = 22959183027n, d = 22959183029n, e = 22959183030n;
+  const w = world({ values: [a, a, a, d, e], side: 'sell', co: { minOrders: 3, maxOrders: 8 } });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId;
+  for (const i of [0, 1, 2, 3, 4]) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.0.${i}` });
+  w.clock.ms += 61_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'sign');
+});
+
+test('AUD fit: equal-size passes go to the earlier joiners (tickets from before a small move are not passed over for later ones)', async () => {
+  const w = world({ values: tenth(8), co: SERVER });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId;
+  for (let i = 0; i < 4; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid, pool: { ...w.state.reserves } }), { source: `10.0.0.${i}` });
+  w.state.reserves = { reserveA: 336_000_000n, reserveB: rBAt(336_000_000n) };
+  for (let i = 4; i < 8; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid, pool: { ...w.state.reserves } }), { source: `10.0.0.${i}` });
+  w.clock.ms += 121_000; await w.co.tick();
+  assert.deepEqual(passOf(w).map((t) => lc(t.leaf)).sort(), leavesOf(w, [0, 1, 2, 3]));
+});
+
+test('AUD full: a round full of tickets no pass can come from sheds those it can not price (no strike), so it takes new joins', async () => {
+  const w = world({ values: tenth(8), co: { ...SERVER, maxOrders: 8 } });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId;
+  for (let i = 0; i < 8; i++) await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.0.${i}` });
+  const n = w.notes[0].value - FEE, minNet = (FEE * 10000n + 999n) / 1000n - FEE;
+  for (let i = 0; i < 8; i++) holdRead(w, i, tightRead(w, n, n + 3n * minNet + 1n)); // each could share a round of tiny notes, not of these
+  const toks = [...w.co._state().tickets.values()].map((t) => t.token);
+  w.clock.ms += 121_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'join');
+  assert.ok(w.co.publicView().count <= 1, `${w.co.publicView().count}`);
+  assert.ok(toks.filter((t) => /cannot be priced together/.test(w.co.orderView(t).why || '')).length >= 7);
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('AUD fees: a ticket over the 10% fee cap is never put in a pass (even with an open send); it waits, then leaves; nobody is struck', async () => {
+  const w = world({ values: [150_000n, 150_000n, ...tenth(4)], co: { minOrders: 4, maxPasses: 1 } });
+  await w.co.tick();
+  const tokens = await joinAll(w, [0, 1, 2, 3, 4, 5]);
+  w.clock.ms += 61_000; await w.co.tick();
+  await signAll(w, tokens, [0, 1, 2, 3, 4, 5]);
+  w.state.relay = async () => ({ status: 'failed', error: 'prover down' });
+  w.state.fee = 16_000n; // 10.7% of the small notes
+  await w.co.tick(); // the send fails; back to join with the new fee; the small ones are pending
+  assert.equal(w.co.publicView().fee, 16_000n);
+  w.state.relay = async (job) => ({ status: 'settled', txHash: w.state.landJob(job) });
+  w.clock.ms += 61_000; await w.co.tick();
+  if (w.co.publicView().phase === 'sign') assert.deepEqual(passOf(w).map((t) => lc(t.leaf)).sort(), leavesOf(w, [2, 3, 4, 5]));
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('AUD join: a retried copy of a join that is still being checked when the round prices gets the token (not "busy"), and the page signs', async () => {
+  const w = world({ values: V4, co: { minOrders: 4 } });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId;
+  const T0 = w.T.orderTicket({ note: w.notes[0], roundId: rid });
+  let hold = null;
+  w.state.hooks.spent = async () => { if (hold) await hold; };
+  const first = await w.co.join(T0, { source: 'page' });
+  let release; hold = new Promise((ok) => { release = ok; });
+  const second = w.co.join(T0, { source: 'page' }).catch((e) => e); // its reads hang
+  await sleep(5); hold = null;
+  await joinAll(w, [1, 2, 3]);
+  w.clock.ms += 61_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'sign');
+  release();
+  const r2 = await second;
+  assert.equal(r2.token, first.token, String(r2.message || ''));
+});
+
+test('AUD page: before signing, the order view failing past the page\'s retries (502s) does not end the page: it keeps asking, signs, settles; no strike', async () => {
+  const w = world({ values: V4, co: { minOrders: 4 } });
+  await w.co.tick();
+  const base = fetchFor(w.co); let bad = 0;
+  const fetchImpl = async (url, init = {}) => { if (/\/order$/.test(url) && bad < 9) { bad++; return new Response('<html>502</html>', { status: 502 }); } return base(url, init); };
+  const p = pageOf(w, 0, { fetchImpl, pollMs: 2 });
+  for (let k = 0; k < 400 && w.co.publicView().count < 1; k++) await sleep(5);
+  const tokens = await joinAll(w, [1, 2, 3]);
+  w.clock.ms += 61_000; await w.co.tick();
+  for (let k = 0; k < 600 && !w.co._state()?.signed?.has(lc(w.notes[0].leaf)); k++) await sleep(5);
+  await signAll(w, tokens, [1, 2, 3]);
+  await w.co.tick();
+  assert.equal((await p).status, 'settled');
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('AUD page: a join whose answers are all lost (past the page\'s retries) is not called "out": the page asks again, gets its token, signs', async () => {
+  const w = world({ values: V4, co: { minOrders: 4 } });
+  await w.co.tick();
+  const base = fetchFor(w.co); let lost = 0;
+  const fetchImpl = async (url, init = {}) => {
+    const r = await base(url, init);
+    if (/\/join$/.test(url) && !/"probe":true/.test(init.body) && lost < 7) { lost++; throw new TypeError('fetch failed'); } // it landed; the answers never arrive
+    return r;
+  };
+  const p = pageOf(w, 0, { fetchImpl, pollMs: 2 });
+  for (let k = 0; k < 600 && w.co.publicView().count < 1; k++) await sleep(5);
+  const tokens = await joinAll(w, [1, 2, 3]);
+  w.clock.ms += 61_000; await w.co.tick();
+  for (let k = 0; k < 800 && !w.co._state()?.signed?.has(lc(w.notes[0].leaf)); k++) await sleep(5);
+  assert.ok(w.co._state().signed.has(lc(w.notes[0].leaf)), 'signed');
+  await signAll(w, tokens, [1, 2, 3]);
+  await w.co.tick();
+  assert.equal((await p).status, 'settled');
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('AUD rejoin: a note dropped (struck) and back in the round gets that strike taken back when its earlier send lands', async () => {
+  const w = world({ values: V4, co: { minOrders: 3, maxPasses: 2 } });
+  const tokens = await toSign(w);
+  await signAll(w, tokens, [0, 1, 2, 3]);
+  w.state.relay = async () => ({ status: 'failed', error: 'proving timed out' });
+  await w.co.tick();
+  await signAll(w, tokens.slice(1), [1, 2, 3]);
+  w.clock.ms += 31_000; await w.co.tick();
+  const o0 = 'owner:' + lc(w.notes[0].owner);
+  assert.equal(w.co._strikeCount(o0), 1);
+  if (w.co._state().phase !== 'join') { w.clock.ms += 31_000; await w.co.tick(); }
+  const tok2 = (await w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: w.co.publicView().roundId }), { source: '10.0.0.0' })).token;
+  w.state.landJob(w.state.sent[0].job);
+  w.clock.ms += 20_000; await w.co.tick();
+  w.clock.ms += 20_000; await w.co.tick();
+  assert.ok(w.co._history().find((x) => x.result.pass === 1), 'pass 1 credited');
+  assert.equal(w.co._strikeCount(o0), 0);
+  assert.equal(w.co.orderView(tokens[0]).phase, 'done', 'the old page finds the result too');
+  assert.equal(w.co.orderView(tok2).phase, 'done');
+});
+
+test('AUD credit: a send is credited only with ALL its output notes in the spending block (a same-total send sharing some is not)', async () => {
+  const w = world({ values: [500_000n, 1_000_000n, 2_000_000n, 750_000n, 750_000n] });
+  await w.co.tick(); const rid = w.co.publicView().roundId; const tk = [];
+  for (const i of [0, 1, 2, 3]) tk[i] = (await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.0.${i}` })).token;
+  w.clock.ms += 61_000; await w.co.tick();
+  const jobs = []; w.state.relay = async (job) => { jobs.push(job); return { status: 'failed', error: 'relay: timed out' }; };
+  await signAll(w, [0, 1, 2, 3].map((i) => tk[i]), [0, 1, 2, 3]); await w.co.tick();
+  await signAll(w, [0, 1, 2, 3].map((i) => tk[i]), [0, 1, 2, 3]); await w.co.tick();
+  await signAll(w, [0, 1, 2].map((i) => tk[i]), [0, 1, 2]); w.clock.ms += 31_000; await w.co.tick();
+  tk[4] = (await w.co.join(w.T.orderTicket({ note: w.notes[4], roundId: rid }), { source: '10.0.0.4' })).token;
+  w.clock.ms += 61_000; await w.co.tick();
+  await signAll(w, [0, 1, 2, 4].map((i) => tk[i]), [0, 1, 2, 4]); await w.co.tick();
+  const X = jobs[0];
+  land(w, X, undefined, '0x' + 'a1'.repeat(32));
+  const nuF = [...w.co._state().byNu.values()].find((t) => lc(t.leaf) === lc(w.notes[4].leaf)).nullifier;
+  w.state.spent.add(lc(nuF)); w.state.spentAt.set(lc(nuF), 999); w.state.blocks.set(999, { tx: '0x' + '99'.repeat(32), leaves: ['0x' + '77'.repeat(32)] });
+  for (let k = 0; k < 4; k++) { w.clock.ms += 31_000; await w.co.tick(); }
+  assert.notEqual(w.co.orderView(tk[4]).phase, 'done', 'F is not credited with X');
+  assert.equal(w.co.orderView(tk[3]).phase, 'done', 'E (in X) is');
+  assert.equal(w.co._strikeCount('owner:' + lc(w.notes[3].owner)), 0, 'and its strike is taken back');
+});
+
+test('AUD orphan: a send that lands after its round ended (a later pass settled) is still found and credited', async () => {
+  const w = world({ values: tenth(8), co: { minOrders: 3 } });
+  await w.co.tick(); const rid = w.co.publicView().roundId; const tk = [];
+  for (const i of [0, 1, 2, 3]) tk[i] = (await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.0.${i}` })).token;
+  w.clock.ms += 61_000; await w.co.tick(); await signAll(w, [0, 1, 2, 3].map((i) => tk[i]), [0, 1, 2, 3]);
+  let real = null;
+  w.state.relay = async (job) => { w.state.landJob(job, '0x' + 'c1'.repeat(32)); w.state.reserves = { reserveA: 370_000_000n, reserveB: rBAt(370_000_000n) };
+    real = new Set(w.state.spent); for (const nu of job.nullifiers) w.state.spent.delete(lc(nu)); return { status: 'failed', error: 'timed out' }; };
+  await w.co.tick();
+  for (const i of [4, 5, 6]) tk[i] = (await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid, pool: { reserveA: 370_000_000n, reserveB: rBAt(370_000_000n) } }), { source: `10.0.0.${i}` })).token;
+  w.state.relay = async (job) => ({ status: 'settled', txHash: w.state.landJob(job, '0x' + 'c2'.repeat(32)) });
+  for (let k = 0; k < 4 && !w.co._history().length; k++) { w.clock.ms += 61_000; await w.co.tick();
+    if (w.co.publicView().phase === 'sign') { const ins = [0, 1, 2, 3, 4, 5, 6].filter((i) => w.co.orderView(tk[i]).round); await signAll(w, ins.map((i) => tk[i]), ins); await w.co.tick(); } }
+  w.state.spent = new Set([...real, ...w.state.spent]); // the node catches up: X's notes read spent
+  for (let k = 0; k < 4; k++) { w.clock.ms += 16_000; await w.co.tick(); }
+  assert.ok(w.co._history().some((h) => h.result.txHash === '0x' + 'c1'.repeat(32)), 'X credited');
+  assert.equal(w.co.orderView(tk[0]).phase, 'done');
+});
+
+test('AUD cpu: proof checks are held to a CPU budget a second (a flood of made-up tickets is turned away as busy, not verified)', async () => {
+  const w = world({ values: V4, co: { verifyMsPerSec: 0 } });
+  await w.co.tick();
+  await assert.rejects(w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: w.co.publicView().roundId }), { source: 'x' }), /try again in a moment/);
+  await assert.rejects(w.co.join({ roundId: '0x' + '00'.repeat(32) }, { source: 'x' }), /for another round/, 'a ticket for another round is refused before the budget');
+});
+
+test('AUD config: the server refuses numbers it can not read (JOIN_MS=120_000, SIGN_MS=45, RATE_GET=abc)', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const run = (extra) => spawnSync(process.execPath, [fileURLToPath(new URL('./coordinator-server.mjs', import.meta.url))], { env: { ...process.env, RPC: 'http://127.0.0.1:1', RELAY: 'http://127.0.0.1:1', PORT: '0', ...extra }, encoding: 'utf8', timeout: 10_000 });
+  for (const [env, re] of [[{ JOIN_MS: '120_000' }, /JOIN_MS must be a whole number/], [{ SIGN_MS: '45' }, /SIGN_MS must be/], [{ RATE_GET: 'abc' }, /RATE_GET must be/], [{ MAX_ORDERS: '0' }, /MAX_ORDERS must be/]]) {
+    const r = run(env);
+    assert.notEqual(r.status, 0); assert.match(r.stderr, re);
+  }
+});
+
+test('AUD quote: a reloaded page that can not read the relay quote declines the pass (free) instead of waiting to be struck', async () => {
+  const w = world({ values: V4, co: { minOrders: 3 } }); await w.co.tick();
+  const rid = w.co.publicView().roundId;
+  await w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid }), { source: 'page' });
+  const tokens = await joinAll(w, [1, 2, 3]); w.clock.ms += 61_000; await w.co.tick();
+  await signAll(w, tokens, [1, 2, 3]);
+  const T = pageTrade(w); T.quoteRelayFees = async () => { throw new Error('quote: 503'); };
+  const p = pageOf(w, 0, { trade: T, pollMs: 2 });
+  const r = await p;
+  assert.match(r.why, /could not read the relay's quote/);
+  w.clock.ms += 31_000; await w.co.tick();
+  assert.equal(w.co._strikeCount('owner:' + lc(w.notes[0].owner)), 0);
+});
+
+test('AUD pass: a pass number shown again with other terms is not signed a second time (the first order is sent again)', async () => {
+  const w = world({ values: V4, co: { minOrders: 4 } });
+  await w.co.tick();
+  const base = fetchFor(w.co); let swap = false, signs = 0;
+  const fetchImpl = async (url, init = {}) => {
+    if (/\/sign$/.test(url) && ++signs <= 7) { if (signs === 1) await base(url, init); if (signs === 7) swap = true; throw new TypeError('fetch failed'); } // taken; every answer is lost
+    const r = await base(url, init);
+    if (swap && /\/order$/.test(url)) { const v = await r.json(); if (v.round) { v.signed = false; v.round.total = String(BigInt(v.round.total) + 1000n); } return new Response(JSON.stringify(v), { status: 200 }); }
+    return r;
+  };
+  const steps = [];
+  const p = pageOf(w, 0, { fetchImpl, pollMs: 2, onState: (s) => steps.push(s.step) });
+  for (let k = 0; k < 400 && w.co.publicView().count < 1; k++) await sleep(5);
+  const tokens = await joinAll(w, [1, 2, 3]);
+  w.clock.ms += 61_000; await w.co.tick();
+  for (let k = 0; k < 400 && !swap; k++) await sleep(5);
+  await sleep(150); swap = false;
+  assert.equal(steps.filter((s) => s === 'signing').length, 1, 'one order for pass 1');
+  await signAll(w, tokens, [1, 2, 3]);
+  await w.co.tick();
+  assert.equal((await Promise.race([p, sleep(20_000).then(() => ({ status: 'still running' }))])).status, 'settled');
+});
+
+test('AUD reserves: a pool read wider than u64 is refused (the signature binds 8 bytes)', () => {
+  const w = world({ values: V4 });
+  const T = w.T;
+  assert.throws(() => T.orderTicket({ note: w.notes[0], roundId: '0x' + '11'.repeat(32), pool: { reserveA: 1n << 64n, reserveB: 5n } }), /two positive reserves/);
+});
+
+test('AUD xff: TRUST_PROXY=1 with a public BIND and no TRUSTED_PROXIES is refused', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL('./coordinator-server.mjs', import.meta.url))], { env: { ...process.env, RPC: 'http://127.0.0.1:1', RELAY: 'http://127.0.0.1:1', PORT: '0', TRUST_PROXY: '1', BIND: '0.0.0.0' }, encoding: 'utf8', timeout: 10_000 });
+  assert.notEqual(r.status, 0); assert.match(r.stderr, /TRUSTED_PROXIES/);
+});
+
+test('AUD liveness: a ticket whose page stopped checking in leaves at pricing (no strike); a polling page stays', async () => {
+  const w = world({ values: V4.concat([900_000n]), co: { minOrders: 4, staleMs: 300_000 } });
+  await w.co.tick();
+  const tokens = await joinAll(w, [0, 1, 2, 3, 4]);
+  for (let k = 0; k < 5; k++) { w.clock.ms += 61_000; for (const t of tokens.slice(0, 4)) w.co.orderView(t); } // page 4 is gone
+  w.clock.ms += 61_000; for (const t of tokens.slice(0, 4)) w.co.orderView(t);
+  await w.co.tick();
+  assert.equal(w.co.orderView(tokens[4]).phase, 'out');
+  assert.match(w.co.orderView(tokens[4]).why, /stopped checking in/);
+  assert.equal(w.co.publicView().phase, 'sign');
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('AUD K10: the relay says settled and the notes are spent, but in a block without this send\'s outputs: not credited', async () => {
+  const w = world({ values: V4 });
+  const tokens = await toSign(w);
+  await signAll(w, tokens, [0, 1, 2, 3]);
+  w.state.relay = async (job) => { w.state.landJob({ nullifiers: job.nullifiers, leaves: ['0x' + '77'.repeat(32)] }, '0x' + 'ab'.repeat(32)); return { status: 'settled', txHash: '0x' + 'ab'.repeat(32) }; };
+  await w.co.tick();
+  assert.equal(w.co._history().length, 0, 'nothing credited');
+  assert.notEqual(w.co.orderView(tokens[0]).phase, 'done');
+});
+
+test('AUD K7: a re-join with a tighter read is refused while the pool read fails (the held read stays)', async () => {
+  const w = world({ values: Array(5).fill(10_000_000n), co: SERVER });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId, net = w.notes[0].value - FEE;
+  const tp = tightRead(w, net, net);
+  const near = { reserveA: w.state.reserves.reserveA, reserveB: w.state.reserves.reserveB * 1005n / 1000n };
+  await w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid, pool: near }), { source: '6.6.6.6' });
+  const real = w.trade.readPool;
+  w.trade.readPool = async () => { throw new Error('rpc: down'); };
+  await assert.rejects(w.co.join(w.T.orderTicket({ note: w.notes[0], roundId: rid, pool: tp }), { probe: true }), /moved since your page read it/);
+  w.trade.readPool = real;
+  assert.deepEqual(w.co._state().tickets.get(lc(w.notes[0].leaf)).joinPool, near);
+});
+
+test('AUD K5: a ticket whose only open send is stale (the pool moved) is not exempt: over the fee cap, it leaves', async () => {
+  const w = world({ values: [150_000n, 150_000n, ...tenth(4)], co: { minOrders: 4, maxPasses: 1 } });
+  await w.co.tick();
+  const tokens = await joinAll(w, [0, 1, 2, 3, 4, 5]);
+  w.clock.ms += 61_000; await w.co.tick();
+  await signAll(w, tokens, [0, 1, 2, 3, 4, 5]);
+  w.state.relay = async () => { w.state.reserves = { reserveA: 345_000_000n, reserveB: rBAt(345_000_000n) }; return { status: 'failed', error: 'timed out' }; };
+  w.state.fee = 16_000n;
+  await w.co.tick();
+  w.state.relay = async (job) => ({ status: 'settled', txHash: w.state.landJob(job) });
+  w.clock.ms += 61_000; await w.co.tick();
+  assert.ok(w.co._state().attempts[0].stale);
+  assert.ok(!w.co._state().tickets.has(lc(w.notes[0].leaf)));
+  assert.match(w.co.orderView(tokens[0]).why || '', /fee rose/);
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('AUD K4: a ticket whose page refuses a round of itself and minOrders-1 of the smallest notes (but takes minOrders-2) is gone', async () => {
+  const w = world({ values: tenth(4), co: SERVER });
+  await w.co.tick();
+  await joinAll(w, [0, 1, 2, 3]);
+  const n = w.notes[0].value - FEE, minNet = (FEE * 10000n + 999n) / 1000n - FEE;
+  holdRead(w, 0, tightRead(w, n, n + 2n * minNet + minNet / 2n));
+  const tok0 = w.co._state().tickets.get(lc(w.notes[0].leaf)).token;
+  w.clock.ms += 121_000; await w.co.tick();
+  assert.ok(!w.co._state().tickets.has(lc(w.notes[0].leaf)));
+  assert.match(w.co.orderView(tok0).why || '', /price moved/);
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('AUD fee: every pass is priced at the relay quote now (a drop between joining and pricing prices lower); it settles, no strike', async () => {
+  const w = world({ values: V4, co: { minOrders: 4 } });
+  await w.co.tick();
+  const tokens = await joinAll(w, [0, 1, 2, 3]);
+  w.state.fee = 8_000n;
+  w.clock.ms += 61_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'sign');
+  assert.equal(w.co._state().snapshot.fee, 8_000n);
+  await signAll(w, tokens, [0, 1, 2, 3]);
+  await w.co.tick();
+  assert.equal(w.co.orderView(tokens[0]).phase, 'done');
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('AUD kept: a round output the page recorded (nothing secret) is rebuilt from the wallet key and counted, whatever memo the batch carried', async () => {
+  const w = world({ values: V4 });
+  const tokens = await toSign(w);
+  const signed = await signAll(w, tokens, [0, 1, 2, 3]);
+  const o = signed[0].outNote;
+  const rec = { anchor: w.T.noteAnchor(w.notes[0]), asset: o.asset, value: String(o.value), cx: o.cx, cy: o.cy, leaf: o.leaf };
+  const n = w.T.keptNote(WALLETS[0], rec);
+  assert.equal(lc(n.secret), lc(o.secret)); assert.equal(BigInt(n.blinding), BigInt(o.blinding)); assert.equal(n.nullifier, o.nullifier ?? n.nullifier);
+  assert.equal(w.T.keptNote(WALLETS[1], rec), null, 'another wallet gets nothing');
+  const events = [{ leaf: o.leaf, leafIndex: 7, memo: '0x' + 'ab'.repeat(169), block: 300 }]; // a memo this wallet can't open
+  const none = await w.T.witBalance({ walletPriv: WALLETS[0], events, spent: async () => false });
+  const got = await w.T.witBalance({ walletPriv: WALLETS[0], events, spent: async () => false, kept: [rec] });
+  const all = (h) => [...h.wit.notes, ...h.eth.notes];
+  assert.equal(all(none).length, 0);
+  assert.equal(all(got).length, 1); assert.equal(all(got)[0].value, BigInt(o.value)); assert.equal(all(got)[0].block, 300);
+  const spentNow = await w.T.witBalance({ walletPriv: WALLETS[0], events, spent: async () => true, kept: [rec] });
+  assert.equal(all(spentNow).length, 0, 'spent: not counted');
+  const notIn = await w.T.witBalance({ walletPriv: WALLETS[0], events: [], spent: async () => false, kept: [rec] });
+  assert.equal(all(notIn).length, 0, 'not on chain: not counted');
+});
+
+test('AUD bar a: a leave queued while pricing bars the note when the round falls back to join', async () => {
+  const w = world({ values: tenth(4), co: { minOrders: 4, maxOrders: 8 } });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId;
+  const toks = [];
+  for (const i of [0, 1, 2, 3]) toks.push((await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.0.${i}` })).token);
+  let once = true;
+  w.state.hooks.witness = async () => { if (once) { once = false; assert.deepEqual(w.co.leave(toks[3]), { left: true, queued: true }); } };
+  w.clock.ms += 61_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'join');
+  assert.equal(w.co.publicView().count, 3);
+  await assert.rejects(w.co.join(w.T.orderTicket({ note: w.notes[3], roundId: rid }), { source: '10.0.0.3' }), /declined/);
+  assert.equal(w.co._strikes.size, 0);
+});
+test('AUD bar b: a leave queued before the first fit is applied when too few fit', async () => {
+  const w = world({ values: tenth(4), co: { minOrders: 4, maxOrders: 8 } });
+  await w.co.tick();
+  const rid = w.co.publicView().roundId;
+  const toks = [];
+  for (const i of [0, 1, 2, 3]) toks.push((await w.co.join(w.T.orderTicket({ note: w.notes[i], roundId: rid }), { source: `10.0.0.${i}` })).token);
+  const read = w.trade.readPool; let once = true;
+  w.trade.readPool = async () => { if (once && w.co._state().phase === 'pricing') { once = false; assert.deepEqual(w.co.leave(toks[3]), { left: true, queued: true }); } return read(); };
+  w.clock.ms += 61_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'join');
+  assert.equal(w.co.publicView().count, 3, 'the leaver no longer holds a place');
+  assert.equal(w.co._state().tickets.has(lc(w.notes[3].leaf)), false);
+  await assert.rejects(w.co.join(w.T.orderTicket({ note: w.notes[3], roundId: rid }), { source: '10.0.0.3' }), /declined/);
+});
+
+// ---- the page's own protections (internal audit, 2026-12-14) ----
+test('AUD page C16: a coordinator pricing on a pool pushed since the page joined is refused by the page (join-read floor), and the page leaves', async () => {
+  const w = world({ values: tenth(4), co: SERVER });
+  await w.co.tick();
+  // a second coordinator on the pushed pool (WIT ~4x dearer) prices the same notes: its view is what the page is shown
+  const w2 = world({ values: tenth(4), co: SERVER, reserves: { init: true, reserveA: 660_000_000n, reserveB: 333_333_333_333_334n } });
+  w2.clock.chainSecs = w.clock.chainSecs;
+  await w2.co.tick(); const t2 = await joinAll(w2, [0, 1, 2, 3]);
+  w2.clock.ms += 121_000; await w2.co.tick(); assert.equal(w2.co.publicView().phase, 'sign');
+  const base = fetchFor(w.co); const steps = []; let leaves = 0;
+  const fetchImpl = async (url, init = {}) => {
+    if (/\/order$/.test(url) && !init.method) return { status: 200, ok: true, json: async () => JSON.parse(JSON.stringify(w2.co.orderView(t2[0]), (_, x) => (typeof x === 'bigint' ? x.toString() : x))) };
+    if (/\/leave$/.test(url)) leaves++;
+    return base(url, init);
+  };
+  const stop = new AbortController();
+  const r = await pageOf(w, 0, { fetchImpl, signal: stop.signal, onState: (s) => { steps.push(s.step); if (s.step === 'signing') stop.abort(); } });
+  assert.ok(!steps.includes('signing'), 'nothing signed: ' + steps.join(' | '));
+  assert.equal(r.status, 'out'); assert.match(r.why, /worse than when you joined/);
+  assert.equal(leaves, 1, 'the refusing page tells the coordinator');
+});
+
+test('AUD page P15: a page that refuses a round (its own minOut) leaves it, so nobody is struck and the rest settle', async () => {
+  const w = world({ values: V4 });
+  await w.co.tick();
+  const pages = [0, 1, 2].map((i) => pageOf(w, i));
+  const refuser = pageOf(w, 3, { minOut: 10n ** 30n });
+  const res = await drive(w, [...pages, refuser]);
+  assert.deepEqual(res.map((r) => r.status), ['settled', 'settled', 'settled', 'out']);
+  assert.equal(w.co._strikes.size, 0, 'the refusing page is not struck');
+});
+
+test('AUD page C3: the withdraw asks again after a busy answer ("try again in a moment"): the join that landed is left, no strike', async () => {
+  const w = world({ values: V4, co: { minOrders: 3 } });
+  await w.co.tick();
+  const ctl = new AbortController(), base = fetchFor(w.co);
+  let busy = 3, joined = null;
+  const fetchImpl = async (url, init) => {
+    if (/\/join$/.test(url) && /"withdraw":true/.test(init.body) && busy-- > 0) return { status: 400, ok: false, json: async () => ({ error: 'join: try again in a moment' }) };
+    if (/\/join$/.test(url) && !/"probe":true/.test(init.body)) { joined = base(url, init).catch((e) => e); await joined; ctl.abort(); throw Object.assign(new Error('aborted'), { name: 'AbortError' }); }
+    return base(url, init);
+  };
+  const res = await pageOf(w, 0, { fetchImpl, signal: ctl.signal, pollMs: 2 });
+  assert.equal(res.status, 'out');
+  assert.equal(busy, -1, 'asked past the busy answers');
+  assert.equal(w.co.publicView().count, 0, 'the join that went in was left');
+});
+
+test('AUD page P6: a /sign whose answers are all lost (past the retries, never reaching the coordinator) is signed again; settles, no strike', async () => {
+  const w = world({ values: V4 });
+  await w.co.tick();
+  let lost = 7;
+  const base = fetchFor(w.co);
+  const f0 = async (url, init = {}) => { if (/\/sign$/.test(url) && lost-- > 0) throw new TypeError('fetch failed'); return base(url, init); };
+  const pages = [0, 1, 2, 3].map((i) => pageOf(w, i, i === 0 ? { fetchImpl: f0 } : {}));
+  for (let k = 0; k < 400 && w.co.publicView().count < 4; k++) await sleep(5);
+  w.clock.ms += 61_000; await w.co.tick();
+  assert.equal(w.co.publicView().phase, 'sign');
+  for (let k = 0; k < 1000 && (w.co._state()?.signed?.size ?? 0) < 4; k++) await sleep(5);
+  assert.ok(lost < 0, 'the lost answers were hit');
+  assert.equal(w.co._state().signed.size, 4, 'page 0 signed again after its answers were lost');
+  await w.co.tick();
+  const res = await Promise.all(pages);
+  assert.deepEqual(res.map((r) => r.status), ['settled', 'settled', 'settled', 'settled'], JSON.stringify(res.map((r) => r.why)));
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('AUD page P14: with checkPool on, a lagging RPC ("not the pool\'s right now") is waited out, not declined', async () => {
+  const w = world({ values: V4 });
+  await w.co.tick();
+  let lag = 2;
+  const W = (v) => BigInt(v).toString(16).padStart(64, '0');
+  const rpc = async (m) => {
+    if (m !== 'eth_call') throw new Error('test: ' + m);
+    const r = lag-- > 0 ? { reserveA: w.state.reserves.reserveA + 7n, reserveB: w.state.reserves.reserveB } : w.state.reserves;
+    return '0x' + W(1) + W(1) + W(2) + W(r.reserveA) + W(r.reserveB) + W(30) + W(1000);
+  };
+  const T0 = makeWitnessTrade({ chainId: 31337, pool: POOL, fetchImpl: noNet, rpc });
+  const pt = pageTrade(w); T0.readPool = pt.readPool; T0.quoteRelayFees = pt.quoteRelayFees; T0.nullifierSpent = pt.nullifierSpent; T0.orderLanded = pt.orderLanded;
+  const p0 = pageOf(w, 0, { trade: T0, checkPool: true });
+  const others = [1, 2, 3].map((i) => pageOf(w, i));
+  for (let k = 0; k < 400 && w.co.publicView().count < 4; k++) await sleep(5);
+  w.clock.ms += 61_000; await w.co.tick();
+  for (let k = 0; k < 1000 && (w.co._state()?.signed?.size ?? 0) < 4; k++) await sleep(5);
+  assert.ok(lag < 0, 'the lagging read was hit: ' + lag);
+  assert.equal(w.co._state().signed.size, 4, 'page 0 signed once its RPC caught up');
+  await w.co.tick();
+  const res = await Promise.all([p0, ...others]);
+  assert.deepEqual(res.map((r) => r.status), ['settled', 'settled', 'settled', 'settled'], JSON.stringify(res.map((r) => r.why)));
+  assert.equal(w.co._strikes.size, 0);
+});
+
+test('AUD page P4: a lastSigned deadline far in the future is capped at 30 minutes: the page does not wait past it', async () => {
+  const w = world({ values: V4 });
+  let now = w.clock.chainSecs, reads = 0;
+  const chainNow = async () => { if (++reads > 2000) throw new Error('still waiting'); now += 60; return now; };
+  const fetchImpl = async (url, init = {}) => {
+    const ok = (b) => ({ status: 200, ok: true, json: async () => b });
+    if (/\/round$/.test(url)) return ok({ phase: 'sign', roundId: '0x' + 'ab'.repeat(32), fee: '13000', count: 4 });
+    if (/\/join$/.test(url)) return ok({ roundId: '0x' + 'ab'.repeat(32), token: 'tk', lastSigned: { pass: 1, deadline: String(now + 10 ** 9) } });
+    return ok({ phase: 'out', why: 'gone' });
+  };
+  const r = await pageOf(w, 0, { fetchImpl, chainNow });
+  assert.equal(r.status, 'out');
+  assert.ok(reads < 200, `waited ${reads} reads`);
 });

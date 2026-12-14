@@ -572,17 +572,23 @@ How it behaves now (after both audits):
 - The coordinator keeps rounds under 12% (`MAX_IMPACT_BPS`, 1 to 14%, at least 1% under the page's 15%, refused at
   start otherwise: IMD 9f014bd #5): at join a note is taken only if `minOrders` notes its size would fit on the pool
   as it is then (a bigger note is told to swap alone), so any `minOrders` tickets always fit together and no early
-  ticket can crowd a round below `minOrders` (IMD 40f5c1d #1). At pricing a ticket the pool has since made too big
-  leaves; then the pass is fitted in join order: a ticket is in if, with it, the total stays under the cap AND every
-  page in the pass would sign the price (its minimum above, checked 0.5% inside). No ticket's minimum holds the
-  round back: a ticket already in whose page refuses a bigger pass (a pool read from before a market move, or a
-  crafted one) waits instead, and the pass is fitted again without it whenever that makes it bigger (IMD 2804cd4
-  #1). A page's minimum only falls as the total does, so every fit is a pass its pages sign. The rest wait in the round as
-  standby, take a place if a later pass has one (a member declines, is dropped or leaves), and are told to join the
-  next round when it settles (IMD 92e745b #2, 9f014bd #4, #9). A ticket its page would refuse even alone, at the pool
-  now, leaves with no strike. If fewer than `minOrders` fit, the round waits for more joins before pricing again.
-  Pages are not made to decline for a market move or a round's size, so no network is struck for either, and adding
-  size gets nobody struck or shut out.
+  ticket can crowd a round below `minOrders` (IMD 40f5c1d #1). The pool read a ticket signs may be no tighter than
+  the pool as the coordinator reads it at join (by half the room between the cap and the page's 15%; a tighter one
+  is answered "try again" and the page reads again), and a ticket sent again with a new read is held to the same
+  bound, so a fresh ticket's page signs any round under the cap and its read decides nothing for anyone else (IMD
+  8093c10 #1). At pricing a ticket the pool has since made too big leaves. Each page then has a level: the largest
+  round total it would sign (its minimum above, checked 0.5% inside). The pass is the largest set of tickets whose
+  total is under every member's level and under the cap, the earliest in join order among sets that large, so no
+  set of tickets that would all sign together is bigger, and no ticket's minimum holds the round back (IMD 9f014bd
+  #4, 2804cd4 #1, 8093c10 #1, #2; checked against every subset in random rounds). Tickets with an order in a send
+  that can still land are fitted the same way, first in order (#9). The rest wait in the round as standby, take a
+  place if a later pass has one (a member declines, is dropped or leaves), and are told to join the next round when
+  it settles (IMD 92e745b #2, 9f014bd #9). A ticket no round of `minOrders` could take (its page refuses even alone,
+  or with `minOrders` - 1 of the smallest notes a round takes) leaves with no strike, so it can't hold a place. If
+  fewer than `minOrders` fit, the round waits for more joins before pricing again, re-reading its fee each window
+  like any waiting round (8093c10 #8). Pages are not made to decline for a market move or a round's size, so no
+  network is struck for either. A round full of tickets no pass can come from sheds those outside the best fit (no
+  strike), so held reads can't shut new joiners out; the fee is re-read before every pass (2026-12-14 audit).
 - The page checks the round's fee against its OWN relay quote, for its own batch size (4), before joining and again
   before every signature (`signOrder` `maxFee`): at most 1.5x. A sell's quote (in WIT) is priced at the pool it
   joined at, so a pushed pool can't raise the cap (IMD 40f5c1d #2). A quote it cannot read keeps the last good one;
@@ -595,11 +601,13 @@ How it behaves now (after both audits):
   once answered, so a failed read retries it (IMD 9f014bd #6, #8). A reloaded page gets its token back before any fee
   check can turn it away, and learns from the coordinator the last pass and deadline its note signed (`lastSigned`,
   shown to that ticket only, in any phase), so it waits that order out like any other; the deadline it is told is
-  capped at 30 minutes from now. Leave while a join is still out withdraws it, asking until answered (busy and
-  rate-limited answers retry): a note already in gets its token back and is left; one not in yet (still being
-  checked, or not yet arrived) is marked as left this round, and that join is refused when it gets to its last check
-  (which has no await before the insert). Nobody is struck for a join whose answer never arrived (IMD 9f014bd #7,
-  2804cd4 #2).
+  capped at 30 minutes from now. Leave with no token yet (a join or a reloaded page's probe still out, or Leave
+  before either) withdraws the note: a note already in gets its token back, is marked as left this round (so another
+  copy of its join can't land) and is left; one not in yet (still being checked, or not yet arrived) is marked, and
+  that join is refused at its last check (which has no await before the insert). The page asks until answered: no
+  answer (unreachable, 429, 5xx, a body that is not an answer, or busy) asks again; a refusal (a ticket for a round
+  that is over) ends it at once. Marks are capped. Nobody is struck for a join whose answer never arrived (IMD
+  9f014bd #7, 2804cd4 #2, 8093c10 #3 to #7).
 - A send is recorded as settled only from the chain: its notes all spent AND the spending block holding its output
   notes, the transaction named from the chain. That holds for the relay's "settled" too (its word alone settles
   nothing: IMD 40f5c1d #11), and notes each spent some other way are never a landing (#6). A failed read while
@@ -662,6 +670,32 @@ Second round (2026-12-13, two fresh blind reviewers, each finding proved with a 
 - All fixed as above, and every probe rerun against the fixed code. Page wiring: a round option in the swap box
   (on by default when a coordinator is configured), a Leave button, 2% default slippage in a round; devnet buy and
   sell through rounds both settled.
+
+Internal audit (2026-12-14, 16 blind reviewers, 34 merged findings, each verified against the code with a test;
+all confirmed: 1 high, 15 medium, 14 low, 4 info). All fixed, each with a regression test that fails without it:
+- Server: a request target that does not parse is a 400 (it ended the process). Every number in the env must be a
+  whole number in range (JOIN_MS=120_000 was NaN and switched off the clock and every cap). MIN_ORDERS is 4 or more
+  (with 3 the fee sits a few percent under the page's 1.5x cap, so a small gas dip shut every page out). A page's
+  order, sign and leave requests count on its order token, so a neighbour on the same network can't spend its budget
+  and get it struck. x-forwarded-for is read only from the proxy itself; an address with a port counts as its address;
+  TRUST_PROXY=1 with a public BIND and no TRUSTED_PROXIES is refused. The proof check of a join gets at most 300 ms
+  of CPU a second, so a flood of made-up tickets slows joins but never signing, leaving or the round's clock.
+- Fit: a set as big as the one kept replaces it only if it is earlier in join order (a later read no longer wins a
+  tie); a level whose largest set fails the exact check by rounding tries one fewer; a ticket over the 10% fee cap is
+  never put in a pass (pending ones wait, the rest leave); a round full of tickets no pass can come from sheds those
+  outside the best fit, with no strike; the fee is re-read before every pass; a page that has not checked in for 10
+  minutes leaves at pricing, with no strike.
+- Sends: a send is credited only when ALL its output notes are in the spending block (two sends of the same total
+  make the same output note for a member in both); a round that ended with a send unresolved is still checked; a
+  note dropped and back carries its strikes and old token, so a late landing takes back the right strike.
+- Page: no answer to a join, a probe, a leave or an order read is never taken as "out" or as an end: it asks again,
+  and any stop before signing gets the note out of the round first (withdraw, then leave, each until answered);
+  a page out of time leaves, signed or not; a page that can't read the relay quote declines (free); a pass number is
+  signed once (shown again, the same order is sent again); a retried join that lost the race to pricing gets its
+  token; the page keeps each round output it signs for (nothing secret: the wallet key rebuilds it) and the balance
+  counts it, so a coordinator changing the memo (not under the order's signature) can't hide a note from this page.
+- The signed pool read is bound as u64 (the pool's width), and a withdraw mark of a join still being checked is never
+  the one a flood of marks evicts.
 
 Ask Tacit before launch: how its settle service prices a swap fee (ETH and WIT), what happens to a mixed batch
 when one member fails, which proving lane a swap uses, and whether the swap signature can bind the pool id.
