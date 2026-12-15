@@ -19,6 +19,47 @@ The code under review is the latest commit on `main` of
 `AUDIT-SHA256.txt` instead: the SHA-256 of every in-scope file). Tacit is at commit `71237ff`. Dependencies are copied
 into `contracts/lib/` (no submodules), so a plain `git clone` builds and tests.
 
+## This round: ArchivePayouts (new, not deployed)
+
+`contracts/src/ArchivePayouts.sol` pays ETH to the wallets backing Archive pieces, in rounds. It stands alone: no other
+contract calls it and it calls none (other than sending ETH). Nothing of it is deployed yet, so everything can change.
+
+**How it works.** The artist opens round `n` with `openRound(round, root, total, listHash)`, funding `total` in full from
+the ETH sent plus `spare`. The list is a merkle tree over `leafOf(wallet, amount)` (hashed twice). For 180 days anyone can
+send `claim(wallet, claims)`; the ETH always goes to `wallet`, once per round. After that anyone can `close` the round and
+its leftover goes to `spare`, which only a later round can use. No owner functions besides opening rounds, no upgrade.
+
+**The list rule (off chain).** Every wallet that minted a piece whose backing is still locked, weighted by the LP shares
+locked, at most 50,000,000 shares a piece (backing has no upper limit and can be redeemed after 24 hours). It is read at one
+block, chosen before a payout is made public. A piece resold privately still pays the wallet that minted it, because its
+current holder isn't public. The list tool and the page that claims are not in this repository (shared on request).
+
+**Trust.** The artist decides who is on a list. Once a round is open, nobody should be able to change it, drain it or stop a
+listed wallet from claiming.
+
+**Properties we want confirmed**
+1. The balance always covers every open round's unclaimed part plus `spare`, in any order of open, claim and close.
+2. No wallet is paid twice for a round, and no proof works for another wallet, amount or round's root.
+3. A list that adds up to more than its round can't touch another round's ETH.
+4. ETH leaves an open round only through a claim from that round's list. The artist can't change or end it early.
+5. Reentry from a paid wallet (the artist's included, or an EIP-7702 account) gains nothing.
+6. The same `openRound` sent twice opens one round.
+
+**Known and accepted**
+- `spare` is the artist's to allocate: a later round can list any wallet. The comments say so.
+- The contract can't check that a list adds up to `total`, or that the published file matches `listHash`.
+- A wrong root locks a round's ETH for 180 days, then it returns to `spare`. There is no cancel, on purpose.
+- If the artist's key is lost, open rounds still pay, but `spare` stays in the contract.
+- A wallet that refuses ETH can't be paid elsewhere. ETH forced in by `selfdestruct` is never counted or paid out.
+- One claim for several rounds is all or nothing.
+
+**Already reviewed.** Three internal reviews (December 15), answered in this commit: naming the round so a resend can't open
+a second one; `listHash` and the ETH sent in `RoundOpened`; comments that overstated the guarantee; a dry run of
+`DeployPayouts.s.sol` now writes `.dryrun.json`, and on mainnet the script refuses any other artist address.
+
+**Files:** `contracts/src/ArchivePayouts.sol`, `contracts/script/DeployPayouts.s.sol`,
+`contracts/test/ArchivePayouts.t.sol` (13 tests: `forge test --match-contract ArchivePayouts`).
+
 ## Next round: WITNESS, contracts and trading code
 
 WITNESS (WIT) is a confidential meme token on Tacit's minted-asset rail: `Witness.sol` is a capped ERC-20 whose only
