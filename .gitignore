@@ -1,9 +1,11 @@
-# This repository publishes the contracts and the audit brief only.
+# This repository publishes the contracts, the audit brief and the CDP-to-art guide only.
 # Everything else in this folder (art, mint page, handoff and launch docs) stays local.
 /*
 !/.gitignore
 !/README.md
 !/AUDIT.md
+!/CDP-TO-ART.md
+!/LICENSE
 !/contracts/
 
 # Build output and local-only tooling

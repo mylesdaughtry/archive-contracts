@@ -5,15 +5,19 @@ pool on Ethereum. Each piece is its own small contract that Tacit's `Confidentia
 minting a piece opens a position backed by TAC/cETH liquidity, and the piece is held as a private note. A paid sale
 (tickets, a block-hash draw, waves) decides who may mint which piece.
 
-**Status: under audit, not deployed.** Start with **[AUDIT.md](AUDIT.md)**: scope, how it works, roles, the properties
+**Status: live on Ethereum mainnet.** The series was deployed December 2, 2026 (sale
+`0x38fb67B3cae065D1a7C284C9ccE6Bf08d2138e4a`). Start with **[AUDIT.md](AUDIT.md)**: scope, how it works, roles, the properties
 to check, known limits and how to run the tests. [`contracts/README.md`](contracts/README.md) covers the design in depth.
+
+**Want to do this with your own art?** [CDP-TO-ART.md](CDP-TO-ART.md) explains how a loan position becomes an artwork, with a
+worked example and a script that deploys one piece.
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `contracts/src/` | The contracts: `ShieldedEdition`, `ArchiveEdition`, `ArchiveSale`, `ArchiveToken`, `ArchiveFactory`, `ArchiveRenderer` |
-| `contracts/script/` | `DeployArchive.s.sol` (the series deploy), its settings (`archive.env`), Etherscan verification |
+| `contracts/script/` | `DeployEdition.s.sol` (one artwork), `DeployArchive.s.sol` (the series deploy), its settings (`archive.env`), Etherscan verification |
 | `contracts/test/` | Local tests against Tacit's real pool, plus mainnet-fork tests in `test/fork/` |
 | `contracts/fixtures/` | Exact outputs of Tacit's pinned proof program used by the tests |
 | `contracts/build/` | ABIs, bytecode and Etherscan standard-JSON inputs |
@@ -29,3 +33,7 @@ forge test   # the first run downloads solc 0.8.36
 ```
 
 Fork tests: `MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'`.
+
+## License
+
+[MIT](LICENSE). The copied-in dependencies in `contracts/lib/` keep their own license files.

@@ -4,7 +4,7 @@ test = "test"
 out = "out"
 libs = ["lib"]
 solc = "0.8.36"
-fs_permissions = [{ access = "read", path = "./fixtures" }, { access = "read-write", path = "./deployments" }]
+fs_permissions = [{ access = "read", path = "./fixtures" }, { access = "read", path = "./art" }, { access = "read-write", path = "./deployments" }]
 via_ir = true
 optimizer = true
 optimizer_runs = 1
