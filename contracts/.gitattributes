@@ -1,0 +1,2 @@
+# The airdrop tree is pinned by its sha256 (test/WitnessAirdropTree.t.sol): never rewrite its line endings
+deployments/witness-airdrop-15pct.json -text

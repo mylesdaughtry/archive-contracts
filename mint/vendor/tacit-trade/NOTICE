@@ -1,0 +1,14 @@
+These files are Tacit's browser SDK modules, copied unmodified from github.com/z0r0z/tacit at commit
+122da901d0f00a45a5a8c542ac8dc5df64d4d582 (HEAD of main on 2026-12-13), directory dapp/:
+
+  confidential-swap.js   OP_SWAP intent/batch assembler and self-check (buildIntent, buildBatch, verifyBatch,
+                         solveClearing, clearingPriceBperA). sha256 70e1d31ae232ceb201211df0494309fe0fc221a469b4ab206e254f90df73f5b8
+  confidential-lp.js     LP maths and the protocol-fee pool id (poolIdWithProtocolFee, lpShareId, isqrt,
+                         MINIMUM_LIQUIDITY, lpAddShares). sha256 7affe1fd997dd53d490042c1bc4b6ac972e4ef562465c30dd95306322a78ecc0
+  sp1-stdin.js           The guest's program input per op type, field for field as each harness writes it. Used by
+                         ../../witness-trade.test.mjs only (to check op shapes); the site does not load it.
+                         sha256 7c201927d8eee01bdc3bf8206773f583e24be75ba50cbb9acf4f93d6bf5e1f15
+
+None of them imports anything. They live here, not in ../tacit/, so the live Archive site's vendored set (71237ff) is
+untouched. ../../witness-trade.js constructs them the way Tacit's own app does (dapp/confidential-pool-ux.js and
+dapp/confidential-swap-coordinator.js); every other primitive it uses comes from ../tacit/ unmodified.

@@ -131,6 +131,15 @@ contract ArchiveMainnetForkTest is Test {
         (,,, rEth, rTac,, shares) = POOL.pools(TAC_CETH); // CETH < TAC, so reserveA is cETH
     }
 
+    /// ETH that buys at least SHARES of TAC/tETH LP at the pool's CURRENT share price, with 10% headroom, aligned
+    /// to the pool's 1e10 unit. This used to be a fixed 0.06 ETH, which bought 200M shares when it was written;
+    /// fees have raised the share price since, and at block 26,615,216 it bought 189M, failing every test that
+    /// mints. A fork test has to size its inputs from the state it forks, not from the day it was written.
+    function _ethForShares() internal view returns (uint256) {
+        (uint256 rEth,, uint256 shares) = _reserves();
+        return ((SHARES * rEth * 11) / (shares * 10) + 1) * UNIT;
+    }
+
     function _pv() internal view returns (ConfidentialPool.PublicValues memory pv) {
         pv.version = 1;
         pv.chainBinding = keccak256(abi.encodePacked(block.chainid, address(POOL)));
@@ -157,7 +166,7 @@ contract ArchiveMainnetForkTest is Test {
     /// The minter adds TAC + ETH to the live pool through the live AMM, then shields SHARES into a private LP note.
     function _lpNote(bytes32 noteLeaf) internal returns (bytes32 depositId) {
         (uint256 rEth, uint256 rTac,) = _reserves();
-        uint256 ethAmt = 0.06 ether;
+        uint256 ethAmt = _ethForShares();
         uint256 tacAmt = (ethAmt / UNIT * rTac / rEth + 1_000_000) * UNIT; // a little extra TAC; the excess is refunded
         vm.deal(minter, 1 ether);
         deal(address(TAC_TOKEN), minter, tacAmt);
@@ -290,8 +299,12 @@ contract ArchiveMainnetForkTest is Test {
         assertEq(art.position(), nu);
         assertEq(art.files(), 1);
 
+        // Trades sized to the pool, not fixed: 50 round trips of 0.5 ETH earned a file when the pool was smaller,
+        // but the same volume moves a deeper pool's fee index less. A fifth of the pool's ETH per leg, aligned.
+        (uint256 rEthNow,,) = _reserves();
+        uint256 leg = (rEthNow / 5) * UNIT;
         vm.deal(trader, 10_000 ether);
-        for (uint256 i; i < 50; ++i) _roundTrip(0.5 ether);
+        for (uint256 i; i < 50; ++i) _roundTrip(leg);
         assertGt(art.files(), 1, "live trades grow the proof-minted piece");
     }
 
@@ -436,7 +449,7 @@ contract ArchiveMainnetForkTest is Test {
     /// the mint page's one transaction does before settling the `wrapcdpmint` proof.
     function _shieldFrom(address who, bytes32 commit) internal returns (bytes32 depositId) {
         (uint256 rEth, uint256 rTac,) = _reserves();
-        uint256 ethAmt = 0.06 ether;
+        uint256 ethAmt = _ethForShares();
         uint256 tacAmt = (ethAmt / UNIT * rTac / rEth + 1_000_000) * UNIT;
         vm.deal(who, 1 ether);
         deal(address(TAC_TOKEN), who, tacAmt);

@@ -6,7 +6,8 @@ minting a piece opens a position backed by TAC/cETH liquidity, and the piece is 
 (tickets, a block-hash draw, waves) decides who may mint which piece.
 
 **Status: live on Ethereum mainnet.** The series was deployed December 2, 2026 (sale
-`0x38fb67B3cae065D1a7C284C9ccE6Bf08d2138e4a`). Start with **[AUDIT.md](AUDIT.md)**: scope, how it works, roles, the properties
+`0x38fb67B3cae065D1a7C284C9ccE6Bf08d2138e4a`) and the ticket market December 3
+(`0xFe14F246C0277DfB0192b6Af824b30C2Cabdcd51`). Start with **[AUDIT.md](AUDIT.md)**: scope, how it works, roles, the properties
 to check, known limits and how to run the tests. [`contracts/README.md`](contracts/README.md) covers the design in depth.
 
 **Want to do this with your own art?** [CDP-TO-ART.md](CDP-TO-ART.md) explains how a loan position becomes an artwork, with a
@@ -16,7 +17,8 @@ worked example and a script that deploys one piece.
 
 | Path | What |
 |---|---|
-| `contracts/src/` | The contracts: `ShieldedEdition`, `ArchiveEdition`, `ArchiveSale`, `ArchiveToken`, `ArchiveFactory`, `ArchiveRenderer` |
+| `contracts/src/` | The contracts: `ShieldedEdition`, `ArchiveEdition`, `ArchiveSale`, `ArchiveToken`, `ArchiveFactory`, `ArchiveRenderer`, `ArchiveTicketMarket`, `ArchivePayouts`; and WITNESS's: `Witness`, `WitnessCurve`, `WitnessReserve`, `WitnessSale`, `WitnessArt` |
+| `mint/` | WITNESS's off-chain trading code, published for review |
 | `contracts/script/` | `DeployEdition.s.sol` (one artwork), `DeployArchive.s.sol` (the series deploy), its settings (`archive.env`), Etherscan verification |
 | `contracts/test/` | Local tests against Tacit's real pool, plus mainnet-fork tests in `test/fork/` |
 | `contracts/fixtures/` | Exact outputs of Tacit's pinned proof program used by the tests |
@@ -36,4 +38,5 @@ Fork tests: `MAINNET_RPC_URL=<archive RPC> forge test --match-path 'test/fork/*'
 
 ## License
 
-[MIT](LICENSE). The copied-in dependencies in `contracts/lib/` keep their own license files.
+The contracts, their tests and tools, and the guide are [MIT](LICENSE). The code in `mint/` is published for review and is not
+covered by that license. The copied-in dependencies in `contracts/lib/` keep their own license files.

@@ -91,10 +91,10 @@ contract ArtInsteadOfALoanTest is Test {
     }
 
     function test_the_deploy_script() public {
-        vm.setEnv("POOL", vm.toString(address(pool)));
-        vm.setEnv("NAME", "From the script");
-        vm.setEnv("SVG", "art/example.svg");
-        ShieldedEdition e = new DeployEdition().run();
+        // Settings are passed in, not set in the environment, which every test running at the same time shares.
+        ShieldedEdition e = new DeployEdition().deploy(
+            DeployEdition.Settings(address(pool), 1, ETH, BACKING, 0, address(0), "From the script", "", "art/example.svg")
+        );
         assertEq(e.MAX_SUPPLY(), 1);
         assertEq(e.COLLATERAL_ASSET(), ETH);
         assertEq(e.COLLATERAL_PER_UNIT(), BACKING);
